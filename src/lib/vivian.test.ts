@@ -21,6 +21,7 @@ import {
 test('formatSettingLabel strips _id/_ids and capitalizes cleanly', () => {
   assert.equal(formatSettingLabel('welcome_channel_id'), 'Welcome channel');
   assert.equal(formatSettingLabel('staff_role_ids'), 'Staff role');
+  assert.equal(formatSettingLabel('auto_role_ids'), 'Auto role');
   assert.equal(formatSettingLabel('xp_cooldown_seconds'), 'Xp cooldown seconds');
 });
 
@@ -30,7 +31,10 @@ test('categorizeSetting places moderation, antiraid, ids, modules, economy, and 
   assert.equal(categorizeSetting('antiraid_join_threshold'), 'Moderation');
   assert.equal(categorizeSetting('jail_role_id'), 'Moderation');
   assert.equal(categorizeSetting('welcome_channel_id'), 'Channels and roles');
+  assert.equal(categorizeSetting('auto_role_ids'), 'Channels and roles');
+  assert.equal(categorizeSetting('level_up_channel_id'), 'Channels and roles');
   assert.equal(categorizeSetting('leveling_enabled'), 'Community modules');
+  assert.equal(categorizeSetting('ai_assistant_enabled'), 'Community modules');
   assert.equal(categorizeSetting('currency_name'), 'Economy and appearance');
   assert.equal(categorizeSetting('daily_reset_hour'), 'Schedules');
 });
@@ -85,20 +89,17 @@ test('computeSettingsPatch detects only real changes and enforces 30-key limit',
     mod_role_ids: ['111'],
   };
   const draft = buildDraftFromSettings(current);
-  // Reorder JSON keys in draft — should still yield 0 changes
   draft.quiet_hours = JSON.stringify({ end: 7, start: 23 }, null, 2);
   let res = computeSettingsPatch(draft, current);
   assert.equal(res.changedKeys.length, 0);
   assert.equal(res.formError, null);
 
-  // Modify a boolean and number
   draft.leveling_enabled = false;
   draft.xp_cooldown_seconds = '90';
   res = computeSettingsPatch(draft, current);
   assert.deepEqual(res.changedKeys, ['leveling_enabled', 'xp_cooldown_seconds']);
   assert.deepEqual(res.patch, { leveling_enabled: false, xp_cooldown_seconds: 90 });
 
-  // Exceed 30 changes
   const manyCurrent: Record<string, number> = {};
   for (let i = 0; i < 31; i += 1) manyCurrent[`k_${i}`] = 1;
   const manyDraft = buildDraftFromSettings(manyCurrent);
@@ -122,7 +123,7 @@ test('snowflake validation and mention/URL extraction work reliably', () => {
 
 test('URL sanitizers block javascript: and untrusted avatar origins without throwing', () => {
   assert.equal(sanitizePublicUrl('javascript:alert(1)', '/'), '/');
-  assert.equal(sanitizePublicUrl('https://esil.life/profile.html', '/'), 'https://esil.life/profile.html');
+  assert.equal(sanitizePublicUrl('https://vivian.lat/profile.html', '/'), 'https://vivian.lat/profile.html');
   assert.equal(sanitizeAvatarUrl(null), null);
   assert.equal(sanitizeAvatarUrl('not a url'), null);
   assert.equal(sanitizeAvatarUrl('https://evil.example/a.png'), null);

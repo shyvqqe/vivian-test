@@ -105,7 +105,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     async (guildId: string) => {
       if (!guildId) return;
       const reqSeq = ++loadSeqRef.current;
-      // Clear stale previous guild immediately so metrics/settings never mismatch selector
       setGuildData(null);
       setDraft({});
       setSubmittedErrors({});
@@ -193,8 +192,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setLoadingGuilds(false);
       setStatus({ tone: 'info', text: 'Sign in with Discord to configure your servers.' });
     }
-    // Intentionally triggers when authentication transitions
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authenticated]);
 
   const handleGuildSelectChange = (nextId: string) => {
@@ -310,7 +307,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         },
       );
       setGuildData((prev) => (prev ? { ...prev, settings: result.settings } : prev));
-      // Sync DOM controls to server-normalized values after save
       setDraft(buildDraftFromSettings(result.settings));
       setStatus({ tone: 'success', text: 'Settings saved.' });
       setSaveNotice('All changes were saved to persistent storage.');
@@ -396,7 +392,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         Choose how Vivian works on your server. Your Discord permissions are checked whenever settings are loaded or saved.
       </p>
 
-      {/* Semantic status banner (icon + text, never hue-only) */}
       <div
         role="status"
         aria-live="polite"
@@ -435,7 +430,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         )}
       </div>
 
-      {/* Sign-in panel (exclusively rendered when unauthenticated) */}
       {!authenticated && (
         <section
           aria-labelledby="login-heading"
@@ -458,10 +452,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </section>
       )}
 
-      {/* Authenticated Dashboard Panel */}
       {authenticated && (
         <section aria-label="Server configuration" className="mt-8">
-          {/* Toolbar */}
           <div className="flex flex-wrap items-center gap-3">
             <label
               htmlFor="guild-select"
@@ -510,7 +502,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             )}
           </div>
 
-          {/* 4-column Tabular Metrics Strip */}
           <div className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
             {loadingGuildDetail || !guildData ? (
               ['Members', 'Messages', 'Tracked members', 'Commands'].map((label) => (
@@ -546,7 +537,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             )}
           </div>
 
-          {/* Search & Category Filter Bar */}
           {guildData && (
             <div className="mt-7 flex flex-col gap-3 border-b border-[var(--line)] pb-5 md:flex-row md:items-center md:justify-between">
               <div className="relative w-full md:max-w-xs">
@@ -592,7 +582,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           )}
 
-          {/* Settings Form */}
           {guildData && (
             <form onSubmit={handleSubmit} noValidate className="mt-7">
               {groupedFields.size === 0 ? (
@@ -820,7 +809,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               )}
 
-              {/* Save Bar */}
               <div className="mt-8 flex flex-col justify-between gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5 sm:flex-row sm:items-center">
                 <div className="space-y-1">
                   <p role="status" aria-live="polite" className="text-sm text-[var(--ink-secondary)]">
@@ -856,7 +844,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </form>
           )}
 
-          {/* Guard & Audit Log */}
           {guildData && (
             <section
               aria-labelledby="audit-log-heading"

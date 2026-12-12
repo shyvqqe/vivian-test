@@ -3,10 +3,11 @@ use crate::models::{LoopMode, MusicState};
 use crate::music::{ensure_voice_connection, resolve_track_metadata, start_playback};
 use poise::serenity_prelude::CreateEmbed;
 use rand::seq::SliceRandom;
+use std::time::Duration;
 
 const EMBED_ACCENT: u32 = 0xBFB0D0;
 
-/// Play a track or URL (YouTube, SoundCloud, Spotify, Yandex Music)
+#[doc = "Play a track or URL (YouTube, SoundCloud, Spotify, Yandex Music)"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn play(
     ctx: Context<'_>,
@@ -28,14 +29,25 @@ pub async fn play(
     }
 
     ensure_voice_connection(ctx.serenity_context(), state, guild_id, voice_channel_id).await?;
-    let track = resolve_track_metadata(&config.ytdlp_bin, &query, &ctx.author().name).await?;
+    let track = resolve_track_metadata(
+        &state.http_client,
+        &config.ytdlp_bin,
+        &query,
+        &ctx.author().name,
+    )
+    .await?;
+
+    let channel_name = ctx
+        .guild()
+        .and_then(|g| g.channels.get(&voice_channel_id).map(|c| c.name.clone()))
+        .unwrap_or_else(|| format!("Voice {voice_channel_id}"));
 
     let started_now = {
         let mut map = state.music.write().await;
         let entry = map
             .entry(guild_id.to_string())
             .or_insert_with(|| MusicState::empty(guild_id.to_string()));
-        entry.voice_channel_name = Some(format!("Channel {}", voice_channel_id));
+        entry.voice_channel_name = Some(channel_name);
         if entry.current.is_none() {
             entry.current = Some(track.clone());
             entry.is_playing = true;
@@ -53,51 +65,59 @@ pub async fn play(
 
     let embed = CreateEmbed::new()
         .title(if started_now { "Now playing" } else { "Added to queue" })
-        .description(format!("**{}** — {}\nSource: {}", track.title, track.artist, track.source_platform))
+        .description(format!(
+            "**{}** — {}\nSource: {}",
+            track.title, track.artist, track.source_platform
+        ))
         .color(EMBED_ACCENT);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
 }
 
-/// Pause playback
+#[doc = "Pause the currently playing track"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn pause(ctx: Context<'_>) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
-    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
-        if let Some(lock) = manager.get(guild_id) {
-            let handler = lock.lock().await;
-            let _ = handler.queue().pause();
-        }
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    if let Some(handle) = ctx.data().state.track_handles.read().await.get(&guild_id) {
+        let _ = handle.pause();
     }
-    if let Some(entry) = ctx.data().state.music.write().await.get_mut(&guild_id.to_string()) {
+    if let Some(entry) = ctx.data().state.music.write().await.get_mut(&guild_id) {
         entry.is_paused = true;
+        entry.is_playing = false;
     }
     ctx.say("Playback paused.").await?;
     Ok(())
 }
 
-/// Resume playback
+#[doc = "Resume paused playback"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn resume(ctx: Context<'_>) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
-    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
-        if let Some(lock) = manager.get(guild_id) {
-            let handler = lock.lock().await;
-            let _ = handler.queue().resume();
-        }
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    if let Some(handle) = ctx.data().state.track_handles.read().await.get(&guild_id) {
+        let _ = handle.play();
     }
-    if let Some(entry) = ctx.data().state.music.write().await.get_mut(&guild_id.to_string()) {
+    if let Some(entry) = ctx.data().state.music.write().await.get_mut(&guild_id) {
         entry.is_paused = false;
+        entry.is_playing = entry.current.is_some();
     }
     ctx.say("Playback resumed.").await?;
     Ok(())
 }
 
-/// Skip the current track
+#[doc = "Skip the current track"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
-    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
+    if let Some(handle) = ctx
+        .data()
+        .state
+        .track_handles
+        .write()
+        .await
+        .remove(&guild_id.to_string())
+    {
+        let _ = handle.stop();
+    } else if let Some(manager) = songbird::get(ctx.serenity_context()).await {
         if let Some(lock) = manager.get(guild_id) {
             let mut handler = lock.lock().await;
             handler.stop();
@@ -107,10 +127,22 @@ pub async fn skip(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Stop playback and clear queue
+#[doc = "Stop playback and clear the queue"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap();
+    ctx.data()
+        .state
+        .track_handles
+        .write()
+        .await
+        .remove(&guild_id.to_string());
+    ctx.data()
+        .state
+        .music
+        .write()
+        .await
+        .insert(guild_id.to_string(), MusicState::empty(guild_id.to_string()));
     if let Some(manager) = songbird::get(ctx.serenity_context()).await {
         if let Some(lock) = manager.get(guild_id) {
             let mut handler = lock.lock().await;
@@ -118,66 +150,79 @@ pub async fn stop(ctx: Context<'_>) -> Result<(), Error> {
         }
         let _ = manager.remove(guild_id).await;
     }
-    ctx.data()
-        .state
-        .music
-        .write()
-        .await
-        .insert(guild_id.to_string(), MusicState::empty(guild_id.to_string()));
     ctx.say("Stopped playback and cleared the queue.").await?;
     Ok(())
 }
 
-/// Set player volume (0-200%)
+#[doc = "Seek to a specific timestamp in seconds"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn seek(
+    ctx: Context<'_>,
+    #[description = "Position in seconds"] seconds: u64,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    let handle = ctx
+        .data()
+        .state
+        .track_handles
+        .read()
+        .await
+        .get(&guild_id)
+        .cloned();
+    if let Some(h) = handle {
+        let _ = h.seek_async(Duration::from_secs(seconds)).await;
+        ctx.say(format!("Seeked to **{seconds}s**.")).await?;
+    } else {
+        ctx.say("Nothing is playing right now.").await?;
+    }
+    Ok(())
+}
+
+#[doc = "Set player volume (0-200%)"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn volume(
     ctx: Context<'_>,
     #[description = "Volume percentage (0-200)"] level: u8,
 ) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
+    let guild_id = ctx.guild_id().unwrap().to_string();
     let clamped = level.min(200);
-    if let Some(entry) = ctx.data().state.music.write().await.get_mut(&guild_id.to_string()) {
+    {
+        let mut map = ctx.data().state.music.write().await;
+        let entry = map
+            .entry(guild_id.clone())
+            .or_insert_with(|| MusicState::empty(&guild_id));
         entry.volume = clamped;
     }
-    if let Some(manager) = songbird::get(ctx.serenity_context()).await {
-        if let Some(lock) = manager.get(guild_id) {
-            let handler = lock.lock().await;
-            if let Some(track) = handler.queue().current() {
-                let _ = track.set_volume(f32::from(clamped) / 100.0);
-            }
-        }
+    if let Some(handle) = ctx.data().state.track_handles.read().await.get(&guild_id) {
+        let _ = handle.set_volume(f32::from(clamped) / 100.0);
     }
     ctx.say(format!("Volume set to **{clamped}%**.")).await?;
     Ok(())
 }
 
-/// Set loop mode: off, track, or queue
+#[doc = "Set loop mode: off, track, or queue"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn loop_mode(
     ctx: Context<'_>,
-    #[description = "off, track, or queue"] mode: String,
+    #[description = "Repeat mode"] mode: LoopMode,
 ) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
-    let parsed = match mode.to_lowercase().as_str() {
-        "track" => LoopMode::Track,
-        "queue" => LoopMode::Queue,
-        _ => LoopMode::Off,
-    };
+    let guild_id = ctx.guild_id().unwrap().to_string();
     let mut map = ctx.data().state.music.write().await;
     let entry = map
-        .entry(guild_id.to_string())
-        .or_insert_with(|| MusicState::empty(guild_id.to_string()));
-    entry.loop_mode = parsed;
-    ctx.say(format!("Loop mode updated to **{:?}**.", parsed)).await?;
+        .entry(guild_id.clone())
+        .or_insert_with(|| MusicState::empty(&guild_id));
+    entry.loop_mode = mode;
+    ctx.say(format!("Loop mode updated to **{:?}**.", mode))
+        .await?;
     Ok(())
 }
 
-/// Shuffle the upcoming queue
+#[doc = "Shuffle the upcoming queue"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn shuffle(ctx: Context<'_>) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
+    let guild_id = ctx.guild_id().unwrap().to_string();
     let mut map = ctx.data().state.music.write().await;
-    if let Some(entry) = map.get_mut(&guild_id.to_string()) {
+    if let Some(entry) = map.get_mut(&guild_id) {
         let mut rng = rand::thread_rng();
         entry.queue.shuffle(&mut rng);
     }
@@ -185,14 +230,47 @@ pub async fn shuffle(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Toggle 24/7 voice presence
+#[doc = "Remove a queued track by position (1-based)"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn remove(
+    ctx: Context<'_>,
+    #[description = "Queue position (1-based)"] position: usize,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    let mut map = ctx.data().state.music.write().await;
+    let Some(entry) = map.get_mut(&guild_id) else {
+        ctx.say("The queue is empty.").await?;
+        return Ok(());
+    };
+    if position == 0 || position > entry.queue.len() {
+        ctx.say("Invalid queue position.").await?;
+        return Ok(());
+    }
+    let removed = entry.queue.remove(position - 1);
+    ctx.say(format!("Removed **{}** from the queue.", removed.title))
+        .await?;
+    Ok(())
+}
+
+#[doc = "Clear all upcoming tracks while keeping the current track playing"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn clear(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    if let Some(entry) = ctx.data().state.music.write().await.get_mut(&guild_id) {
+        entry.queue.clear();
+    }
+    ctx.say("Cleared upcoming queue.").await?;
+    Ok(())
+}
+
+#[doc = "Toggle 24/7 voice presence"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn stay_247(ctx: Context<'_>) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
+    let guild_id = ctx.guild_id().unwrap().to_string();
     let mut map = ctx.data().state.music.write().await;
     let entry = map
-        .entry(guild_id.to_string())
-        .or_insert_with(|| MusicState::empty(guild_id.to_string()));
+        .entry(guild_id.clone())
+        .or_insert_with(|| MusicState::empty(&guild_id));
     entry.stay_247 = !entry.stay_247;
     ctx.say(if entry.stay_247 {
         "24/7 mode enabled."
@@ -203,12 +281,32 @@ pub async fn stay_247(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// View the active music queue
+#[doc = "Show the currently playing track"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    let map = ctx.data().state.music.read().await;
+    let Some(now) = map.get(&guild_id).and_then(|e| e.current.as_ref()) else {
+        ctx.say("Nothing is playing right now.").await?;
+        return Ok(());
+    };
+    let embed = CreateEmbed::new()
+        .title("Now playing")
+        .description(format!(
+            "**{}** — {}\nPlatform: {} · Requested by {}",
+            now.title, now.artist, now.source_platform, now.requested_by
+        ))
+        .color(EMBED_ACCENT);
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+#[doc = "View the active music queue"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().unwrap();
+    let guild_id = ctx.guild_id().unwrap().to_string();
     let map = ctx.data().state.music.read().await;
-    let Some(entry) = map.get(&guild_id.to_string()) else {
+    let Some(entry) = map.get(&guild_id) else {
         ctx.say("The queue is empty.").await?;
         return Ok(());
     };
@@ -217,7 +315,7 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     if let Some(now) = &entry.current {
         lines.push(format!("**Now:** {} — {}", now.title, now.artist));
     }
-    for (idx, item) in entry.queue.iter().take(10).enumerate() {
+    for (idx, item) in entry.queue.iter().take(12).enumerate() {
         lines.push(format!("{}. {} — {}", idx + 1, item.title, item.artist));
     }
     if lines.is_empty() {

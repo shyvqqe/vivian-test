@@ -81,6 +81,7 @@ export interface WallPost {
   author: MemberStub | null;
   text: string;
   likes: number;
+  liked_by?: string[];
   created_at?: string;
   comments?: WallComment[];
 }
@@ -146,4 +147,3 @@ export interface AuditLogEntry {
   reason: string;
   created_at: string;
 }
-

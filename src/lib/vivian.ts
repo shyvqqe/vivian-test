@@ -109,10 +109,6 @@ export function findOrphanedIds(
   return [];
 }
 
-/**
- * Canonical structural equality that is insensitive to object key insertion order
- * (fixes false-positive dirty detection for JSON textarea settings).
- */
 export function deepEqualNormalized(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (a === null || b === null || typeof a !== typeof b) return false;
@@ -139,7 +135,6 @@ export type DraftValues = Record<string, string | boolean | string[]>;
 export function serializeSettingForDraft(value: SettingValue): string | boolean | string[] {
   if (typeof value === 'boolean') return value;
   if (Array.isArray(value)) {
-    // Check if string[] for _ids vs arbitrary JSON array
     if (value.every((v) => typeof v === 'string')) {
       return value.map(String);
     }
@@ -232,7 +227,6 @@ export function parseAndValidateSetting(
 
   if (typeof original === 'number') {
     const text = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
-    // Fixes original bug: Number("") === 0 passed Number.isSafeInteger!
     if (text === '') {
       return { ok: false, error: `${label} cannot be empty; enter a whole number.` };
     }
@@ -293,9 +287,6 @@ export function isValidSnowflake(value: string): boolean {
   return SNOWFLAKE_RE.test(value.trim());
 }
 
-/**
- * Extracts a numeric Discord snowflake from raw digits, <@123>, <#123>, or Discord URLs.
- */
 export function extractSnowflakeInput(raw: string): string {
   const trimmed = raw.trim();
   if (SNOWFLAKE_RE.test(trimmed)) return trimmed;
@@ -318,7 +309,7 @@ export function sanitizePublicUrl(raw: unknown, fallback = '/'): string {
       return parsed.href;
     }
   } catch {
-    // fall through
+    return fallback;
   }
   return fallback;
 }
@@ -326,11 +317,7 @@ export function sanitizePublicUrl(raw: unknown, fallback = '/'): string {
 export function sanitizeAvatarUrl(raw: unknown): string | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   const trimmed = raw.trim();
-  // Allow safe local asset paths (for bundled/generated avatars)
-  if (
-    trimmed.startsWith('/src/assets/') ||
-    trimmed.startsWith('/assets/')
-  ) {
+  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/')) {
     return trimmed;
   }
   try {
@@ -339,7 +326,7 @@ export function sanitizeAvatarUrl(raw: unknown): string | null {
       return parsed.href;
     }
   } catch {
-    // invalid URL returns null instead of crashing render
+    return null;
   }
   return null;
 }

@@ -23,7 +23,6 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env()?;
     let state = BotState::load(&config.data_dir).await?;
 
-    // Start Axum dashboard & public profile web server
     let web_state = web::WebState {
         bot: state.clone(),
         config: config.clone(),
@@ -47,29 +46,58 @@ async fn main() -> anyhow::Result<()> {
                 commands::music::resume(),
                 commands::music::skip(),
                 commands::music::stop(),
+                commands::music::seek(),
                 commands::music::volume(),
                 commands::music::loop_mode(),
                 commands::music::shuffle(),
+                commands::music::remove(),
+                commands::music::clear(),
                 commands::music::stay_247(),
+                commands::music::nowplaying(),
                 commands::music::queue(),
                 commands::moderation::warn(),
+                commands::moderation::warnings(),
                 commands::moderation::jail(),
+                commands::moderation::unjail(),
+                commands::moderation::mute(),
+                commands::moderation::unmute(),
+                commands::moderation::kick(),
                 commands::moderation::ban(),
                 commands::moderation::purge(),
+                commands::moderation::lockdown(),
+                commands::moderation::unlock(),
                 commands::community::profile(),
                 commands::community::daily(),
+                commands::community::balance(),
+                commands::community::pay(),
+                commands::community::leaderboard(),
                 commands::community::set_profile(),
                 commands::community::wall_post(),
+                commands::community::friend(),
+                commands::community::marry(),
+                commands::community::divorce(),
+                commands::community::ask(),
             ],
             prefix_options: poise::PrefixFrameworkOptions {
                 prefix: Some("!".into()),
                 ..Default::default()
+            },
+            pre_command: |ctx| {
+                Box::pin(async move {
+                    if let Some(gid) = ctx.guild_id() {
+                        ctx.data().state.increment_commands(&gid.to_string()).await;
+                    }
+                })
             },
             event_handler: |ctx, event, _framework, data| {
                 Box::pin(async move {
                     match event {
                         FullEvent::Ready { data_about_bot, .. } => {
                             tracing::info!("Vivian online as {}", data_about_bot.user.name);
+                            let sb = songbird::get(ctx).await;
+                            data.state
+                                .attach_discord_handles(ctx.http.clone(), ctx.cache.clone(), sb)
+                                .await;
                             services::spawn_background_tasks(ctx.clone(), data.state.clone());
                         }
                         FullEvent::GuildMemberAddition { new_member } => {

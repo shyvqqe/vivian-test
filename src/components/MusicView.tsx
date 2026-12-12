@@ -147,7 +147,6 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
         </section>
       ) : (
         <section className="mt-8 space-y-6" aria-label="Music player and queue">
-          {/* Server Selector */}
           <div className="flex flex-wrap items-center gap-3">
             <label htmlFor="music-guild-select" className="text-sm font-medium text-[var(--ink-secondary)]">
               Server
@@ -186,7 +185,6 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
             </div>
           )}
 
-          {/* Add Track Form */}
           <form onSubmit={handleEnqueue} className="flex flex-col gap-3 sm:flex-row">
             <input
               type="text"
@@ -210,7 +208,6 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
             <div className="h-56 animate-pulse rounded-2xl border border-[var(--line)] bg-[var(--surface)]" />
           ) : (
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              {/* Now Playing Deck */}
               <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-6 lg:col-span-5">
                 <div className="flex items-center justify-between text-xs uppercase tracking-wider text-[var(--muted)]">
                   <span>Now playing</span>
@@ -246,7 +243,6 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
                   </div>
                 )}
 
-                {/* Transport Controls */}
                 <div className="mt-6 flex flex-wrap items-center gap-2.5 border-t border-[var(--line)] pt-5">
                   <button
                     type="button"
@@ -322,7 +318,6 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
                   </button>
                 </div>
 
-                {/* Volume Control */}
                 <div className="mt-5 flex items-center gap-3">
                   <Volume2 className="h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
                   <input
@@ -343,7 +338,6 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
                 </div>
               </div>
 
-              {/* Queue Panel */}
               <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-6 lg:col-span-7">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-4">
                   <div className="flex items-center gap-2">

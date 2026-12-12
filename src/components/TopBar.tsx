@@ -23,7 +23,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--line)] bg-[#0e0d0c]/90 backdrop-blur-md">
       <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-2 px-4 sm:gap-8 sm:px-7">
-        {/* Zone 1: Single-line brand wordmark */}
         <a
           href="#top"
           onClick={(e) => {
@@ -35,7 +34,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           vivian<span className="text-[var(--accent)]">.</span>
         </a>
 
-        {/* Zone 2: Clean single-line text nav links */}
         <nav aria-label="Primary navigation" className="flex items-center gap-3.5 sm:gap-8">
           <a
             href="#dashboard"
@@ -84,7 +82,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           </a>
         </nav>
 
-        {/* Zone 3: Single primary action */}
         <div className="flex shrink-0 items-center">
           {authenticated ? (
             <button

@@ -33,8 +33,10 @@ export default function App() {
     guildId: initial.guildId,
     memberId: initial.memberId,
   });
-  const [authenticated, setAuthenticated] = useState<boolean>(true);
+  const [sessionReady, setSessionReady] = useState<boolean>(false);
+  const [authenticated, setAuthenticated] = useState<boolean>(false);
   const [csrf, setCsrf] = useState<string>('');
+  const [currentUserId, setCurrentUserId] = useState<string>('');
   const [authBusy, setAuthBusy] = useState<boolean>(false);
 
   useEffect(() => {
@@ -44,13 +46,18 @@ export default function App() {
         if (!active) return;
         setAuthenticated(true);
         setCsrf(session.csrf);
+        setCurrentUserId(session.user?.id ?? '');
       })
       .catch((err) => {
         if (!active) return;
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
           setCsrf('');
+          setCurrentUserId('');
         }
+      })
+      .finally(() => {
+        if (active) setSessionReady(true);
       });
     return () => {
       active = false;
@@ -79,10 +86,12 @@ export default function App() {
       });
       setAuthenticated(false);
       setCsrf('');
+      setCurrentUserId('');
       setActiveView('dashboard');
     } catch {
       setAuthenticated(false);
       setCsrf('');
+      setCurrentUserId('');
     } finally {
       setAuthBusy(false);
     }
@@ -94,6 +103,7 @@ export default function App() {
       const result = await apiRequest<SessionResponse>('/auth/login', { method: 'POST' });
       setAuthenticated(result.authenticated);
       setCsrf(result.csrf);
+      setCurrentUserId(result.user?.id ?? '');
     } finally {
       setAuthBusy(false);
     }
@@ -118,7 +128,7 @@ export default function App() {
         authBusy={authBusy}
       />
 
-      {activeView === 'dashboard' && (
+      {activeView === 'dashboard' && sessionReady && (
         <DashboardView
           authenticated={authenticated}
           csrf={csrf}
@@ -130,7 +140,7 @@ export default function App() {
         />
       )}
 
-      {activeView === 'music' && (
+      {activeView === 'music' && sessionReady && (
         <MusicView authenticated={authenticated} csrf={csrf} onSignIn={handleSignIn} />
       )}
 
@@ -138,6 +148,9 @@ export default function App() {
         <ProfileView
           initialGuildId={profileTarget.guildId}
           initialMemberId={profileTarget.memberId}
+          authenticated={authenticated}
+          csrf={csrf}
+          currentUserId={currentUserId}
         />
       )}
     </div>

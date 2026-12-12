@@ -14,6 +14,7 @@ pub struct AppConfig {
     pub frontend_dist_dir: PathBuf,
     pub data_dir: PathBuf,
     pub ytdlp_bin: String,
+    pub gemini_api_key: Option<String>,
 }
 
 impl AppConfig {
@@ -40,6 +41,10 @@ impl AppConfig {
         let data_dir =
             PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
         let ytdlp_bin = env::var("YTDLP_BIN").unwrap_or_else(|_| "yt-dlp".to_string());
+        let gemini_api_key = env::var("GEMINI_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
 
         Ok(Self {
             discord_token,
@@ -52,6 +57,7 @@ impl AppConfig {
             frontend_dist_dir,
             data_dir,
             ytdlp_bin,
+            gemini_api_key,
         })
     }
 }

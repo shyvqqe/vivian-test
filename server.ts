@@ -16,6 +16,8 @@ import { detectMusicPlatform, MAX_SETTINGS_PATCH_KEYS } from './src/lib/vivian';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STATE_FILE = path.join(DATA_DIR, 'vivian_web_state.json');
 
 interface SessionRecord {
   id: string;
@@ -26,6 +28,13 @@ interface SessionRecord {
     username: string;
     display_name: string;
   };
+}
+
+interface PersistedWebState {
+  guilds: Record<string, GuildPayload>;
+  music: Record<string, MusicState>;
+  auditLogs: Record<string, AuditLogEntry[]>;
+  publicProfiles: Record<string, PublicProfileData>;
 }
 
 const sessions = new Map<string, SessionRecord>();
@@ -68,182 +77,184 @@ function getOrCreateSession(req: express.Request, res: express.Response): Sessio
   return record;
 }
 
-function createInitialGuilds(): Map<string, GuildPayload> {
-  const map = new Map<string, GuildPayload>();
-
-  map.set('108492019482710016', {
-    guild: {
-      id: '108492019482710016',
-      name: 'Nocturne Atelier',
-      member_count: 1482,
-    },
-    stats: {
-      messages: 842910,
-      tracked_members: 1124,
-      commands: 39412,
-    },
-    roles: [
-      { id: '4001', name: 'Curator', managed: false },
-      { id: '4002', name: 'Moderator', managed: false },
-      { id: '4003', name: 'Night Owl', managed: false },
-      { id: '4004', name: 'Supporter', managed: false },
-      { id: '4005', name: 'Quiet Room', managed: false },
-      { id: '4006', name: 'Vivian Bot', managed: true },
-    ],
-    channels: [
-      { id: '5001', name: 'lounge', kind: 'text' },
-      { id: '5002', name: 'introductions', kind: 'text' },
-      { id: '5003', name: 'mod-log', kind: 'text' },
-      { id: '5004', name: 'bot-commands', kind: 'text' },
-      { id: '5005', name: 'showcase', kind: 'text' },
-      { id: '5101', name: 'Listening Room', kind: 'voice' },
-      { id: '5102', name: 'Late Night Radio', kind: 'voice' },
-    ],
-    settings: {
-      leveling_enabled: true,
-      public_profiles_enabled: true,
-      music_queue_enabled: true,
-      welcome_enabled: true,
-      welcome_channel_id: '5002',
-      log_channel_id: '5003',
-      allowed_command_channel_ids: ['5004', '5001'],
-      staff_role_ids: ['4001', '4002'],
-      voice_lobby_channel_id: '5101',
-      moderate_links_enabled: true,
-      moderate_spam_enabled: true,
-      moderate_antiraid_enabled: true,
-      antiraid_join_threshold: 8,
-      jail_role_id: '4005',
-      jail_duration_minutes: 30,
-      currency_name: 'Stardust',
-      daily_reward_amount: 120,
-      xp_cooldown_seconds: 45,
-      season_style: 'Warm Obsidian',
-      daily_reset_hour: 4,
-      quiet_hours: {
-        enabled: true,
-        start_hour: 23,
-        end_hour: 7,
+function createInitialGuilds(): Record<string, GuildPayload> {
+  return {
+    '108492019482710016': {
+      guild: {
+        id: '108492019482710016',
+        name: 'Nocturne Atelier',
+        member_count: 1482,
       },
-      blocked_domains: ['bit.ly', 'tinyurl.com'],
-    },
-  });
-
-  map.set('209184720194810240', {
-    guild: {
-      id: '209184720194810240',
-      name: 'Velvet & Vinyl',
-      member_count: 634,
-    },
-    stats: {
-      messages: 219405,
-      tracked_members: 498,
-      commands: 18930,
-    },
-    roles: [
-      { id: '6001', name: 'Host', managed: false },
-      { id: '6002', name: 'Selector', managed: false },
-      { id: '6003', name: 'Muted', managed: false },
-      { id: '6004', name: 'Vivian', managed: true },
-    ],
-    channels: [
-      { id: '7001', name: 'listening-notes', kind: 'text' },
-      { id: '7002', name: 'arrivals', kind: 'text' },
-      { id: '7003', name: 'audit-log', kind: 'text' },
-      { id: '7101', name: 'Turntable A', kind: 'voice' },
-      { id: '7102', name: 'Turntable B', kind: 'voice' },
-    ],
-    settings: {
-      leveling_enabled: true,
-      public_profiles_enabled: true,
-      music_queue_enabled: true,
-      welcome_enabled: false,
-      welcome_channel_id: '7002',
-      log_channel_id: '7003',
-      allowed_command_channel_ids: ['7001'],
-      staff_role_ids: ['6001'],
-      voice_lobby_channel_id: '7101',
-      moderate_links_enabled: false,
-      moderate_spam_enabled: true,
-      moderate_antiraid_enabled: true,
-      antiraid_join_threshold: 6,
-      jail_role_id: '6003',
-      jail_duration_minutes: 15,
-      currency_name: 'Pressings',
-      daily_reward_amount: 85,
-      xp_cooldown_seconds: 60,
-      season_style: 'Dusty Lavender',
-      daily_reset_hour: 0,
-      quiet_hours: {
-        enabled: false,
-        start_hour: 1,
-        end_hour: 6,
+      stats: {
+        messages: 842910,
+        tracked_members: 1124,
+        commands: 39412,
       },
-      blocked_domains: [],
-    },
-  });
-
-  map.set('310482910482910464', {
-    guild: {
-      id: '310482910482910464',
-      name: 'Quiet Study Hall',
-      member_count: 312,
-    },
-    stats: {
-      messages: 94112,
-      tracked_members: 274,
-      commands: 6240,
-    },
-    roles: [
-      { id: '8001', name: 'Proctor', managed: false },
-      { id: '8002', name: 'Scholar', managed: false },
-      { id: '8003', name: 'Timeout', managed: false },
-    ],
-    channels: [
-      { id: '9001', name: 'desk', kind: 'text' },
-      { id: '9002', name: 'check-in', kind: 'text' },
-      { id: '9003', name: 'reports', kind: 'text' },
-      { id: '9101', name: 'Silent Focus', kind: 'voice' },
-    ],
-    settings: {
-      leveling_enabled: true,
-      public_profiles_enabled: false,
-      music_queue_enabled: false,
-      welcome_enabled: true,
-      welcome_channel_id: '9002',
-      log_channel_id: '9003',
-      allowed_command_channel_ids: ['9001'],
-      staff_role_ids: ['8001'],
-      voice_lobby_channel_id: '9101',
-      moderate_links_enabled: true,
-      moderate_spam_enabled: true,
-      moderate_antiraid_enabled: true,
-      antiraid_join_threshold: 5,
-      jail_role_id: '8003',
-      jail_duration_minutes: 60,
-      currency_name: 'Tokens',
-      daily_reward_amount: 50,
-      xp_cooldown_seconds: 90,
-      season_style: 'Parchment Dark',
-      daily_reset_hour: 5,
-      quiet_hours: {
-        enabled: true,
-        start_hour: 22,
-        end_hour: 8,
+      roles: [
+        { id: '4001', name: 'Curator', managed: false },
+        { id: '4002', name: 'Moderator', managed: false },
+        { id: '4003', name: 'Night Owl', managed: false },
+        { id: '4004', name: 'Supporter', managed: false },
+        { id: '4005', name: 'Quiet Room', managed: false },
+        { id: '4006', name: 'Vivian Bot', managed: true },
+      ],
+      channels: [
+        { id: '5001', name: 'lounge', kind: 'text' },
+        { id: '5002', name: 'introductions', kind: 'text' },
+        { id: '5003', name: 'mod-log', kind: 'text' },
+        { id: '5004', name: 'bot-commands', kind: 'text' },
+        { id: '5005', name: 'showcase', kind: 'text' },
+        { id: '5101', name: 'Listening Room', kind: 'voice' },
+        { id: '5102', name: 'Late Night Radio', kind: 'voice' },
+      ],
+      settings: {
+        leveling_enabled: true,
+        public_profiles_enabled: true,
+        music_queue_enabled: true,
+        welcome_enabled: true,
+        ai_assistant_enabled: true,
+        welcome_channel_id: '5002',
+        log_channel_id: '5003',
+        level_up_channel_id: '5001',
+        allowed_command_channel_ids: ['5004', '5001'],
+        staff_role_ids: ['4001', '4002'],
+        auto_role_ids: ['4003'],
+        voice_lobby_channel_id: '5101',
+        moderate_links_enabled: true,
+        moderate_spam_enabled: true,
+        moderate_antiraid_enabled: true,
+        antiraid_join_threshold: 8,
+        jail_role_id: '4005',
+        jail_duration_minutes: 30,
+        currency_name: 'Stardust',
+        daily_reward_amount: 120,
+        xp_cooldown_seconds: 45,
+        season_style: 'Warm Obsidian',
+        daily_reset_hour: 4,
+        quiet_hours: {
+          enabled: true,
+          start_hour: 23,
+          end_hour: 7,
+        },
+        blocked_domains: ['bit.ly', 'tinyurl.com'],
       },
-      blocked_domains: ['discord.gg'],
     },
-  });
-
-  return map;
+    '209184720194810240': {
+      guild: {
+        id: '209184720194810240',
+        name: 'Velvet & Vinyl',
+        member_count: 634,
+      },
+      stats: {
+        messages: 219405,
+        tracked_members: 498,
+        commands: 18930,
+      },
+      roles: [
+        { id: '6001', name: 'Host', managed: false },
+        { id: '6002', name: 'Selector', managed: false },
+        { id: '6003', name: 'Muted', managed: false },
+        { id: '6004', name: 'Vivian', managed: true },
+      ],
+      channels: [
+        { id: '7001', name: 'listening-notes', kind: 'text' },
+        { id: '7002', name: 'arrivals', kind: 'text' },
+        { id: '7003', name: 'audit-log', kind: 'text' },
+        { id: '7101', name: 'Turntable A', kind: 'voice' },
+        { id: '7102', name: 'Turntable B', kind: 'voice' },
+      ],
+      settings: {
+        leveling_enabled: true,
+        public_profiles_enabled: true,
+        music_queue_enabled: true,
+        welcome_enabled: false,
+        ai_assistant_enabled: true,
+        welcome_channel_id: '7002',
+        log_channel_id: '7003',
+        level_up_channel_id: '7001',
+        allowed_command_channel_ids: ['7001'],
+        staff_role_ids: ['6001'],
+        auto_role_ids: ['6002'],
+        voice_lobby_channel_id: '7101',
+        moderate_links_enabled: false,
+        moderate_spam_enabled: true,
+        moderate_antiraid_enabled: true,
+        antiraid_join_threshold: 6,
+        jail_role_id: '6003',
+        jail_duration_minutes: 15,
+        currency_name: 'Pressings',
+        daily_reward_amount: 85,
+        xp_cooldown_seconds: 60,
+        season_style: 'Dusty Lavender',
+        daily_reset_hour: 0,
+        quiet_hours: {
+          enabled: false,
+          start_hour: 1,
+          end_hour: 6,
+        },
+        blocked_domains: [],
+      },
+    },
+    '310482910482910464': {
+      guild: {
+        id: '310482910482910464',
+        name: 'Quiet Study Hall',
+        member_count: 312,
+      },
+      stats: {
+        messages: 94112,
+        tracked_members: 274,
+        commands: 6240,
+      },
+      roles: [
+        { id: '8001', name: 'Proctor', managed: false },
+        { id: '8002', name: 'Scholar', managed: false },
+        { id: '8003', name: 'Timeout', managed: false },
+      ],
+      channels: [
+        { id: '9001', name: 'desk', kind: 'text' },
+        { id: '9002', name: 'check-in', kind: 'text' },
+        { id: '9003', name: 'reports', kind: 'text' },
+        { id: '9101', name: 'Silent Focus', kind: 'voice' },
+      ],
+      settings: {
+        leveling_enabled: true,
+        public_profiles_enabled: false,
+        music_queue_enabled: false,
+        welcome_enabled: true,
+        ai_assistant_enabled: false,
+        welcome_channel_id: '9002',
+        log_channel_id: '9003',
+        level_up_channel_id: '9001',
+        allowed_command_channel_ids: ['9001'],
+        staff_role_ids: ['8001'],
+        auto_role_ids: ['8002'],
+        voice_lobby_channel_id: '9101',
+        moderate_links_enabled: true,
+        moderate_spam_enabled: true,
+        moderate_antiraid_enabled: true,
+        antiraid_join_threshold: 5,
+        jail_role_id: '8003',
+        jail_duration_minutes: 60,
+        currency_name: 'Tokens',
+        daily_reward_amount: 50,
+        xp_cooldown_seconds: 90,
+        season_style: 'Parchment Dark',
+        daily_reset_hour: 5,
+        quiet_hours: {
+          enabled: true,
+          start_hour: 22,
+          end_hour: 8,
+        },
+        blocked_domains: ['discord.gg'],
+      },
+    },
+  };
 }
 
-const guildsStore = createInitialGuilds();
-
-const musicStore = new Map<string, MusicState>([
-  [
-    '108492019482710016',
-    {
+function createInitialMusic(): Record<string, MusicState> {
+  return {
+    '108492019482710016': {
       guild_id: '108492019482710016',
       voice_channel_name: 'Listening Room',
       is_playing: true,
@@ -281,10 +292,7 @@ const musicStore = new Map<string, MusicState>([
         },
       ],
     },
-  ],
-  [
-    '209184720194810240',
-    {
+    '209184720194810240': {
       guild_id: '209184720194810240',
       voice_channel_name: 'Turntable A',
       is_playing: true,
@@ -303,13 +311,12 @@ const musicStore = new Map<string, MusicState>([
       },
       queue: [],
     },
-  ],
-]);
+  };
+}
 
-const auditLogsStore = new Map<string, AuditLogEntry[]>([
-  [
-    '108492019482710016',
-    [
+function createInitialLogs(): Record<string, AuditLogEntry[]> {
+  return {
+    '108492019482710016': [
       {
         id: 'log-1',
         action: 'antiraid_quarantine',
@@ -335,151 +342,213 @@ const auditLogsStore = new Map<string, AuditLogEntry[]>([
         created_at: '2026-12-12T13:04:00Z',
       },
     ],
-  ],
-]);
+  };
+}
 
-const publicProfiles: Record<string, PublicProfileData> = {
-  '108492019482710016:90128471928371001': {
-    id: '90128471928371001',
-    display_name: 'Elena Rostova',
-    avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
-    guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
-    mood: 'Calm',
-    status_text: 'Archiving ambient vinyl sets and tending the night lounge.',
-    level: 24,
-    messages: 18420,
-    total_xp: 64890,
-    friend_count: 14,
-    xp_into: 490,
-    xp_required: 600,
-    badges: ['Founding Curator', '1,000+ Hours in Voice', 'Night Owl'],
-    economy: {
-      badges: ['Night Owl', 'First Season Patron'],
-      balance: 4820,
-      currency_name: 'Stardust',
-    },
-    relationship: { id: '90128471928371002', display_name: 'Marcus Vance' },
-    friends: [
-      { id: '90128471928371002', display_name: 'Marcus Vance' },
-      { id: '90128471928371003', display_name: 'Soren Lindqvist' },
-    ],
-    wall: [
-      {
-        id: 'w1',
-        author: { id: '90128471928371002', display_name: 'Marcus Vance' },
-        text: 'Left the new tape loop recordings in #showcase.\nLet me know if the track order flows better for tonight.',
-        likes: 9,
-        created_at: '2026-12-11T21:14:00Z',
-        comments: [
-          {
-            id: 'c1',
-            author: { id: '90128471928371001', display_name: 'Elena Rostova' },
-            text: 'Side B transitions are spotless. Queued it for 23:00.',
-            created_at: '2026-12-11T21:29:00Z',
-          },
-        ],
+function createInitialProfiles(): Record<string, PublicProfileData> {
+  return {
+    '108492019482710016:90128471928371001': {
+      id: '90128471928371001',
+      display_name: 'Elena Rostova',
+      avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
+      guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
+      mood: 'Calm',
+      status_text: 'Archiving ambient vinyl sets and tending the night lounge.',
+      level: 24,
+      messages: 18420,
+      total_xp: 64890,
+      friend_count: 14,
+      xp_into: 490,
+      xp_required: 600,
+      badges: ['Founding Curator', '1,000+ Hours in Voice', 'Night Owl'],
+      economy: {
+        badges: ['Night Owl', 'First Season Patron'],
+        balance: 4820,
+        currency_name: 'Stardust',
       },
-      {
-        id: 'w2',
-        author: { id: '90128471928371003', display_name: 'Soren Lindqvist' },
-        text: 'Thanks for updating the quiet hours schedule before finals week!',
-        likes: 4,
-        created_at: '2026-12-09T14:05:00Z',
-      },
-    ],
-  },
-  '108492019482710016:90128471928371002': {
-    id: '90128471928371002',
-    display_name: 'Marcus Vance',
-    avatar_url: '/src/assets/images/avatar_member_marcus_1797099017008.jpg',
-    guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
-    mood: 'Focused',
-    status_text: 'Mastering reel-to-reel loops & documenting analog synths.',
-    level: 19,
-    messages: 11204,
-    total_xp: 41320,
-    friend_count: 11,
-    xp_into: 310,
-    xp_required: 500,
-    badges: ['Tape Archivist', 'Moderator'],
-    economy: {
-      badges: ['First Season Patron'],
-      balance: 2190,
-      currency_name: 'Stardust',
+      relationship: { id: '90128471928371002', display_name: 'Marcus Vance' },
+      friends: [
+        { id: '90128471928371002', display_name: 'Marcus Vance' },
+        { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+      ],
+      wall: [
+        {
+          id: 'w1',
+          author: { id: '90128471928371002', display_name: 'Marcus Vance' },
+          text: 'Left the new tape loop recordings in #showcase.\nLet me know if the track order flows better for tonight.',
+          likes: 9,
+          liked_by: [],
+          created_at: '2026-12-11T21:14:00Z',
+          comments: [
+            {
+              id: 'c1',
+              author: { id: '90128471928371001', display_name: 'Elena Rostova' },
+              text: 'Side B transitions are spotless. Queued it for 23:00.',
+              created_at: '2026-12-11T21:29:00Z',
+            },
+          ],
+        },
+        {
+          id: 'w2',
+          author: { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+          text: 'Thanks for updating the quiet hours schedule before finals week!',
+          likes: 4,
+          liked_by: [],
+          created_at: '2026-12-09T14:05:00Z',
+        },
+      ],
     },
-    relationship: { id: '90128471928371001', display_name: 'Elena Rostova' },
-    friends: [
-      { id: '90128471928371001', display_name: 'Elena Rostova' },
-      { id: '90128471928371003', display_name: 'Soren Lindqvist' },
-    ],
-    wall: [
-      {
-        id: 'w3',
-        author: { id: '90128471928371001', display_name: 'Elena Rostova' },
-        text: 'Sunday listening session starts an hour earlier this week.',
-        likes: 6,
-        created_at: '2026-12-10T18:40:00Z',
+    '108492019482710016:90128471928371002': {
+      id: '90128471928371002',
+      display_name: 'Marcus Vance',
+      avatar_url: '/src/assets/images/avatar_member_marcus_1797099017008.jpg',
+      guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
+      mood: 'Focused',
+      status_text: 'Mastering reel-to-reel loops & documenting analog synths.',
+      level: 19,
+      messages: 11204,
+      total_xp: 41320,
+      friend_count: 11,
+      xp_into: 310,
+      xp_required: 500,
+      badges: ['Tape Archivist', 'Moderator'],
+      economy: {
+        badges: ['First Season Patron'],
+        balance: 2190,
+        currency_name: 'Stardust',
       },
-    ],
-  },
-  '108492019482710016:90128471928371003': {
-    id: '90128471928371003',
-    display_name: 'Soren Lindqvist',
-    avatar_url: '/src/assets/images/avatar_member_soren_1797099016288.jpg',
-    guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
-    mood: 'Listening',
-    status_text: 'Late winter sketchbook & warm espresso.',
-    level: 15,
-    messages: 6830,
-    total_xp: 27400,
-    friend_count: 8,
-    xp_into: 185,
-    xp_required: 400,
-    badges: ['Illustrator', 'Night Owl'],
-    economy: {
-      badges: ['Sketchbook Streak'],
-      balance: 1540,
-      currency_name: 'Stardust',
+      relationship: { id: '90128471928371001', display_name: 'Elena Rostova' },
+      friends: [
+        { id: '90128471928371001', display_name: 'Elena Rostova' },
+        { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+      ],
+      wall: [
+        {
+          id: 'w3',
+          author: { id: '90128471928371001', display_name: 'Elena Rostova' },
+          text: 'Sunday listening session starts an hour earlier this week.',
+          likes: 6,
+          liked_by: [],
+          created_at: '2026-12-10T18:40:00Z',
+        },
+      ],
     },
-    relationship: null,
-    friends: [
-      { id: '90128471928371001', display_name: 'Elena Rostova' },
-      { id: '90128471928371002', display_name: 'Marcus Vance' },
-    ],
-    wall: [],
-  },
-  '209184720194810240:90128471928371001': {
-    id: '90128471928371001',
-    display_name: 'Elena Rostova',
-    avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
-    guild: { id: '209184720194810240', name: 'Velvet & Vinyl' },
-    mood: 'Crate Digging',
-    status_text: '70s Japanese jazz pressings and quiet Sundays.',
-    level: 12,
-    messages: 3420,
-    total_xp: 16210,
-    friend_count: 6,
-    xp_into: 260,
-    xp_required: 350,
-    badges: ['Selector', 'Vinyl Collector'],
-    economy: {
-      badges: ['First Pressing'],
-      balance: 960,
-      currency_name: 'Pressings',
-    },
-    relationship: null,
-    friends: [{ id: '90128471928371002', display_name: 'Marcus Vance' }],
-    wall: [
-      {
-        id: 'w4',
-        author: { id: '90128471928371002', display_name: 'Marcus Vance' },
-        text: 'That Hiroshi Yoshimura reissue sounds unreal on Turntable A.',
-        likes: 5,
-        created_at: '2026-12-08T19:22:00Z',
+    '108492019482710016:90128471928371003': {
+      id: '90128471928371003',
+      display_name: 'Soren Lindqvist',
+      avatar_url: '/src/assets/images/avatar_member_soren_1797099016288.jpg',
+      guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
+      mood: 'Listening',
+      status_text: 'Late winter sketchbook & warm espresso.',
+      level: 15,
+      messages: 6830,
+      total_xp: 27400,
+      friend_count: 8,
+      xp_into: 185,
+      xp_required: 400,
+      badges: ['Illustrator', 'Night Owl'],
+      economy: {
+        badges: ['Sketchbook Streak'],
+        balance: 1540,
+        currency_name: 'Stardust',
       },
-    ],
-  },
-};
+      relationship: null,
+      friends: [
+        { id: '90128471928371001', display_name: 'Elena Rostova' },
+        { id: '90128471928371002', display_name: 'Marcus Vance' },
+      ],
+      wall: [],
+    },
+    '209184720194810240:90128471928371001': {
+      id: '90128471928371001',
+      display_name: 'Elena Rostova',
+      avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
+      guild: { id: '209184720194810240', name: 'Velvet & Vinyl' },
+      mood: 'Crate Digging',
+      status_text: '70s Japanese jazz pressings and quiet Sundays.',
+      level: 12,
+      messages: 3420,
+      total_xp: 16210,
+      friend_count: 6,
+      xp_into: 260,
+      xp_required: 350,
+      badges: ['Selector', 'Vinyl Collector'],
+      economy: {
+        badges: ['First Pressing'],
+        balance: 960,
+        currency_name: 'Pressings',
+      },
+      relationship: null,
+      friends: [{ id: '90128471928371002', display_name: 'Marcus Vance' }],
+      wall: [
+        {
+          id: 'w4',
+          author: { id: '90128471928371002', display_name: 'Marcus Vance' },
+          text: 'That Hiroshi Yoshimura reissue sounds unreal on Turntable A.',
+          likes: 5,
+          liked_by: [],
+          created_at: '2026-12-08T19:22:00Z',
+        },
+      ],
+    },
+  };
+}
+
+function loadState(): PersistedWebState {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (fs.existsSync(STATE_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<PersistedWebState>;
+      const guilds = parsed.guilds ?? createInitialGuilds();
+      const defaults = createInitialGuilds();
+      for (const [gid, defGuild] of Object.entries(defaults)) {
+        if (guilds[gid]) {
+          guilds[gid].settings = { ...defGuild.settings, ...guilds[gid].settings };
+        } else {
+          guilds[gid] = defGuild;
+        }
+      }
+      return {
+        guilds,
+        music: parsed.music ?? createInitialMusic(),
+        auditLogs: parsed.auditLogs ?? createInitialLogs(),
+        publicProfiles: parsed.publicProfiles ?? createInitialProfiles(),
+      };
+    } catch {
+      return {
+        guilds: createInitialGuilds(),
+        music: createInitialMusic(),
+        auditLogs: createInitialLogs(),
+        publicProfiles: createInitialProfiles(),
+      };
+    }
+  }
+  return {
+    guilds: createInitialGuilds(),
+    music: createInitialMusic(),
+    auditLogs: createInitialLogs(),
+    publicProfiles: createInitialProfiles(),
+  };
+}
+
+const persisted = loadState();
+const guildsStore = new Map<string, GuildPayload>(Object.entries(persisted.guilds));
+const musicStore = new Map<string, MusicState>(Object.entries(persisted.music));
+const auditLogsStore = new Map<string, AuditLogEntry[]>(Object.entries(persisted.auditLogs));
+const publicProfiles: Record<string, PublicProfileData> = persisted.publicProfiles;
+
+function saveStateToDisk() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const payload: PersistedWebState = {
+    guilds: Object.fromEntries(guildsStore.entries()),
+    music: Object.fromEntries(musicStore.entries()),
+    auditLogs: Object.fromEntries(auditLogsStore.entries()),
+    publicProfiles,
+  };
+  const tmpFile = `${STATE_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpFile, STATE_FILE);
+}
 
 function validateAndNormalizePatch(
   existing: GuildPayload,
@@ -490,7 +559,10 @@ function validateAndNormalizePatch(
     return { ok: false, error: 'No settings changed.' };
   }
   if (keys.length > MAX_SETTINGS_PATCH_KEYS) {
-    return { ok: false, error: `Save at most ${MAX_SETTINGS_PATCH_KEYS} changed settings at a time.` };
+    return {
+      ok: false,
+      error: `Save at most ${MAX_SETTINGS_PATCH_KEYS} changed settings at a time.`,
+    };
   }
 
   const nextSettings: GuildSettings = { ...existing.settings };
@@ -546,7 +618,6 @@ function validateAndNormalizePatch(
       if (typeof val !== 'number' || !Number.isSafeInteger(val)) {
         return { ok: false, error: `"${key}" must be a whole number.` };
       }
-      // Server-side normalization & bounds clamping
       if (key === 'daily_reset_hour') {
         nextSettings[key] = Math.min(23, Math.max(0, val));
       } else if (val < 0) {
@@ -585,6 +656,10 @@ function validateAndNormalizePatch(
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, runtime: 'node' });
+  });
 
   app.get('/api/session', (req, res) => {
     const session = getOrCreateSession(req, res);
@@ -692,6 +767,7 @@ async function startServer() {
       created_at: new Date().toISOString(),
     });
     auditLogsStore.set(req.params.id, logs.slice(0, 50));
+    saveStateToDisk();
     res.json({ settings: existing.settings });
   });
 
@@ -865,18 +941,21 @@ async function startServer() {
     }
 
     musicStore.set(req.params.id, state);
+    saveStateToDisk();
     res.json(state);
   });
 
   app.get('/api/public/directory', (_req, res) => {
-    const list = Object.values(publicProfiles).map((p) => ({
-      guild_id: p.guild.id,
-      guild_name: p.guild.name,
-      member_id: p.id,
-      display_name: p.display_name,
-      level: p.level,
-      avatar_url: p.avatar_url ?? null,
-    }));
+    const list = Object.values(publicProfiles)
+      .filter((p) => guildsStore.get(p.guild.id)?.settings.public_profiles_enabled !== false)
+      .map((p) => ({
+        guild_id: p.guild.id,
+        guild_name: p.guild.name,
+        member_id: p.id,
+        display_name: p.display_name,
+        level: p.level,
+        avatar_url: p.avatar_url ?? null,
+      }));
     res.json({ profiles: list });
   });
 
@@ -900,6 +979,117 @@ async function startServer() {
       res.status(404).json({ error: 'No public profile was found for this member ID.' });
       return;
     }
+    res.json(profile);
+  });
+
+  app.post('/api/public/guilds/:guildId/members/:memberId/wall', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Sign in with Discord to post on walls.' });
+      return;
+    }
+    const token = req.header('X-CSRF-Token');
+    if (!token || token !== session.csrf) {
+      res.status(403).json({ error: 'Invalid CSRF token.' });
+      return;
+    }
+    const { guildId, memberId } = req.params;
+    const guild = guildsStore.get(guildId);
+    if (!guild || guild.settings.public_profiles_enabled === false) {
+      res.status(403).json({ error: 'Public profiles are disabled on this server.' });
+      return;
+    }
+    const profile = publicProfiles[`${guildId}:${memberId}`];
+    if (!profile) {
+      res.status(404).json({ error: 'Profile not found.' });
+      return;
+    }
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!text || text.length > 500) {
+      res.status(400).json({ error: 'Wall message must be 1 to 500 characters.' });
+      return;
+    }
+    profile.wall = profile.wall ?? [];
+    profile.wall.unshift({
+      id: crypto.randomUUID(),
+      author: {
+        id: session.user.id,
+        display_name: session.user.display_name,
+      },
+      text,
+      likes: 0,
+      liked_by: [],
+      created_at: new Date().toISOString(),
+      comments: [],
+    });
+    profile.wall = profile.wall.slice(0, 30);
+    saveStateToDisk();
+    res.json(profile);
+  });
+
+  app.post('/api/public/guilds/:guildId/members/:memberId/wall/:postId/like', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Sign in with Discord to like posts.' });
+      return;
+    }
+    const token = req.header('X-CSRF-Token');
+    if (!token || token !== session.csrf) {
+      res.status(403).json({ error: 'Invalid CSRF token.' });
+      return;
+    }
+    const { guildId, memberId, postId } = req.params;
+    const profile = publicProfiles[`${guildId}:${memberId}`];
+    if (!profile) {
+      res.status(404).json({ error: 'Profile not found.' });
+      return;
+    }
+    const post = profile.wall?.find((w) => w.id === postId);
+    if (!post) {
+      res.status(404).json({ error: 'Wall post not found.' });
+      return;
+    }
+    post.liked_by = post.liked_by ?? [];
+    const idx = post.liked_by.indexOf(session.user.id);
+    if (idx >= 0) {
+      post.liked_by.splice(idx, 1);
+      post.likes = Math.max(0, post.likes - 1);
+    } else {
+      post.liked_by.push(session.user.id);
+      post.likes += 1;
+    }
+    saveStateToDisk();
+    res.json(profile);
+  });
+
+  app.post('/api/public/guilds/:guildId/members/:memberId/profile', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    const token = req.header('X-CSRF-Token');
+    if (!token || token !== session.csrf) {
+      res.status(403).json({ error: 'Invalid CSRF token.' });
+      return;
+    }
+    const { guildId, memberId } = req.params;
+    if (session.user.id !== memberId) {
+      res.status(403).json({ error: 'You can only edit your own profile.' });
+      return;
+    }
+    const profile = publicProfiles[`${guildId}:${memberId}`];
+    if (!profile) {
+      res.status(404).json({ error: 'Profile not found.' });
+      return;
+    }
+    if (typeof req.body?.mood === 'string') {
+      profile.mood = req.body.mood.trim() || null;
+    }
+    if (typeof req.body?.status_text === 'string') {
+      profile.status_text = req.body.status_text.trim() || null;
+    }
+    saveStateToDisk();
     res.json(profile);
   });
 

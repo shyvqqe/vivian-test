@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub const MAX_SETTINGS_PATCH_KEYS: usize = 30;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QuietHours {
     pub enabled: bool,
     pub start_hour: u8,
@@ -22,15 +23,19 @@ impl Default for QuietHours {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GuildSettings {
     pub leveling_enabled: bool,
     pub public_profiles_enabled: bool,
     pub music_queue_enabled: bool,
     pub welcome_enabled: bool,
+    pub ai_assistant_enabled: bool,
     pub welcome_channel_id: Option<String>,
     pub log_channel_id: Option<String>,
+    pub level_up_channel_id: Option<String>,
     pub allowed_command_channel_ids: Vec<String>,
     pub staff_role_ids: Vec<String>,
+    pub auto_role_ids: Vec<String>,
     pub voice_lobby_channel_id: Option<String>,
     pub moderate_links_enabled: bool,
     pub moderate_spam_enabled: bool,
@@ -54,10 +59,13 @@ impl Default for GuildSettings {
             public_profiles_enabled: true,
             music_queue_enabled: true,
             welcome_enabled: true,
+            ai_assistant_enabled: true,
             welcome_channel_id: None,
             log_channel_id: None,
+            level_up_channel_id: None,
             allowed_command_channel_ids: Vec::new(),
             staff_role_ids: Vec::new(),
+            auto_role_ids: Vec::new(),
             voice_lobby_channel_id: None,
             moderate_links_enabled: true,
             moderate_spam_enabled: true,
@@ -77,6 +85,7 @@ impl Default for GuildSettings {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GuildStats {
     pub messages: u64,
     pub tracked_members: u64,
@@ -94,6 +103,7 @@ pub struct AuditLogEntry {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemberRecord {
     pub id: String,
     pub display_name: String,
@@ -133,20 +143,42 @@ pub struct WallComment {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WallPost {
     pub id: String,
     pub author: MemberStub,
     pub text: String,
     pub likes: u32,
+    pub liked_by: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub comments: Vec<WallComment>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl Default for WallPost {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            author: MemberStub {
+                id: String::new(),
+                display_name: "Member".to_string(),
+            },
+            text: String::new(),
+            likes: 0,
+            liked_by: Vec::new(),
+            created_at: Utc::now(),
+            comments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, poise::ChoiceParameter)]
 #[serde(rename_all = "lowercase")]
 pub enum LoopMode {
+    #[name = "off"]
     Off,
+    #[name = "track"]
     Track,
+    #[name = "queue"]
     Queue,
 }
 
@@ -196,8 +228,25 @@ impl MusicState {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscordRoleStub {
+    pub id: String,
+    pub name: String,
+    pub managed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscordChannelStub {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GuildDataStore {
+    pub name: Option<String>,
+    pub member_count: u64,
     pub settings: GuildSettings,
     pub stats: GuildStats,
     pub members: HashMap<String, MemberRecord>,
@@ -205,6 +254,7 @@ pub struct GuildDataStore {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistentDatabase {
     pub guilds: HashMap<String, GuildDataStore>,
 }
