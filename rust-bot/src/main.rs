@@ -23,17 +23,19 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env()?;
     let state = BotState::load(&config.data_dir).await?;
 
-    let web_state = web::WebState {
-        bot: state.clone(),
-        config: config.clone(),
-    };
-    let listener = tokio::net::TcpListener::bind(&config.web_bind_addr).await?;
-    tracing::info!("Vivian web API listening on {}", config.web_bind_addr);
-    tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, web::build_router(web_state)).await {
-            tracing::error!("Axum web server stopped: {err}");
-        }
-    });
+    if config.enable_web {
+        let web_state = web::WebState {
+            bot: state.clone(),
+            config: config.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind(&config.web_bind_addr).await?;
+        tracing::info!("Vivian web API listening on {}", config.web_bind_addr);
+        tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, web::build_router(web_state)).await {
+                tracing::error!("Axum web server stopped: {err}");
+            }
+        });
+    }
 
     let bot_state = state.clone();
     let bot_config = config.clone();
@@ -41,6 +43,11 @@ async fn main() -> anyhow::Result<()> {
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: vec![
+                commands::admin::setup(),
+                commands::admin::config(),
+                commands::admin::logs(),
+                commands::admin::serverinfo(),
+                commands::admin::help(),
                 commands::music::play(),
                 commands::music::pause(),
                 commands::music::resume(),

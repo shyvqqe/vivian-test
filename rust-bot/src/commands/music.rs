@@ -7,6 +7,12 @@ use std::time::Duration;
 
 const EMBED_ACCENT: u32 = 0xBFB0D0;
 
+fn format_duration(seconds: u64) -> String {
+    let mins = seconds / 60;
+    let secs = seconds % 60;
+    format!("{mins}:{secs:02}")
+}
+
 #[doc = "Play a track or URL (YouTube, SoundCloud, Spotify, Yandex Music)"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn play(
@@ -66,8 +72,11 @@ pub async fn play(
     let embed = CreateEmbed::new()
         .title(if started_now { "Now playing" } else { "Added to queue" })
         .description(format!(
-            "**{}** — {}\nSource: {}",
-            track.title, track.artist, track.source_platform
+            "**{}** — {} `[{}]`\nSource: {}",
+            track.title,
+            track.artist,
+            format_duration(track.duration_seconds),
+            track.source_platform
         ))
         .color(EMBED_ACCENT);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
@@ -293,8 +302,12 @@ pub async fn nowplaying(ctx: Context<'_>) -> Result<(), Error> {
     let embed = CreateEmbed::new()
         .title("Now playing")
         .description(format!(
-            "**{}** — {}\nPlatform: {} · Requested by {}",
-            now.title, now.artist, now.source_platform, now.requested_by
+            "**{}** — {} `[{}]`\nPlatform: {} · Requested by {}",
+            now.title,
+            now.artist,
+            format_duration(now.duration_seconds),
+            now.source_platform,
+            now.requested_by
         ))
         .color(EMBED_ACCENT);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
@@ -313,10 +326,21 @@ pub async fn queue(ctx: Context<'_>) -> Result<(), Error> {
 
     let mut lines = Vec::new();
     if let Some(now) = &entry.current {
-        lines.push(format!("**Now:** {} — {}", now.title, now.artist));
+        lines.push(format!(
+            "**Now:** {} — {} `[{}]`",
+            now.title,
+            now.artist,
+            format_duration(now.duration_seconds)
+        ));
     }
     for (idx, item) in entry.queue.iter().take(12).enumerate() {
-        lines.push(format!("{}. {} — {}", idx + 1, item.title, item.artist));
+        lines.push(format!(
+            "{}. {} — {} `[{}]`",
+            idx + 1,
+            item.title,
+            item.artist,
+            format_duration(item.duration_seconds)
+        ));
     }
     if lines.is_empty() {
         lines.push("Nothing queued yet. Use `/play`.".to_string());

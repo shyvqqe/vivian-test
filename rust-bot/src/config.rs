@@ -5,6 +5,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub discord_token: String,
+    pub enable_web: bool,
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
@@ -21,6 +22,10 @@ impl AppConfig {
     pub fn from_env() -> Result<Self> {
         let discord_token =
             env::var("DISCORD_TOKEN").context("DISCORD_TOKEN environment variable is required")?;
+        let enable_web = matches!(
+            env::var("ENABLE_WEB").unwrap_or_else(|_| "false".to_string()).to_lowercase().as_str(),
+            "1" | "true" | "yes"
+        );
         let client_id = env::var("DISCORD_CLIENT_ID").unwrap_or_default();
         let client_secret = env::var("DISCORD_CLIENT_SECRET").unwrap_or_default();
         let redirect_uri = env::var("DISCORD_REDIRECT_URI")
@@ -31,7 +36,6 @@ impl AppConfig {
             env::var("WEB_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
 
         let secret_str = env::var("SESSION_SECRET").unwrap_or_else(|_| {
-            tracing::warn!("SESSION_SECRET is not set; generating ephemeral key for this process");
             uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string()
         });
 
@@ -48,6 +52,7 @@ impl AppConfig {
 
         Ok(Self {
             discord_token,
+            enable_web,
             client_id,
             client_secret,
             redirect_uri,

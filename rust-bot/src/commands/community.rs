@@ -31,23 +31,47 @@ pub async fn profile(
             ..Default::default()
         });
 
-    let profile_url = format!(
-        "{}/profile/{}/{}",
-        ctx.data().config.public_site_url.trim_end_matches('/'),
-        guild_id,
-        target.id
+    let status_line = [
+        record.mood.as_deref().unwrap_or("").trim(),
+        record.status_text.as_deref().unwrap_or("").trim(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+
+    let mut desc = format!(
+        "Level **{}** · **{} / {} XP** · **{} {}**\nMessages: **{}** · Friends: **{}**",
+        record.level,
+        record.xp_into,
+        record.xp_required.max(1),
+        record.balance,
+        currency,
+        record.messages,
+        record.friends.len()
     );
+    if !status_line.is_empty() {
+        desc = format!("{status_line}\n\n{desc}");
+    }
+    if let Some(partner) = &record.relationship {
+        desc.push_str(&format!("\nPartner: **{}**", partner.display_name));
+    }
+    if !record.badges.is_empty() {
+        desc.push_str(&format!("\nBadges: {}", record.badges.join(" · ")));
+    }
+    if ctx.data().config.enable_web {
+        let profile_url = format!(
+            "{}/profile/{}/{}",
+            ctx.data().config.public_site_url.trim_end_matches('/'),
+            guild_id,
+            target.id
+        );
+        desc.push_str(&format!("\nProfile: {profile_url}"));
+    }
 
     let embed = CreateEmbed::new()
         .title(format!("{} · Profile", record.display_name))
-        .description(format!(
-            "Level **{}** · **{} / {} XP** · **{} {}**\nWeb: {profile_url}",
-            record.level,
-            record.xp_into,
-            record.xp_required.max(1),
-            record.balance,
-            currency
-        ))
+        .description(desc)
         .color(EMBED_ACCENT);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())

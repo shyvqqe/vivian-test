@@ -102,7 +102,7 @@ pub async fn jail(
         .as_deref()
         .and_then(|s| s.parse::<u64>().ok())
     else {
-        ctx.say("Configure a `jail_role_id` in the Vivian dashboard first.")
+        ctx.say("Configure a jail role first with `/setup` or `/config`.")
             .await?;
         return Ok(());
     };
@@ -338,7 +338,9 @@ pub async fn purge(
         .await?;
     let ids: Vec<_> = messages.into_iter().map(|m| m.id).collect();
     let deleted = ids.len();
-    if !ids.is_empty() {
+    if ids.len() == 1 {
+        ctx.channel_id().delete_message(ctx.http(), ids[0]).await?;
+    } else if !ids.is_empty() {
         ctx.channel_id().delete_messages(ctx.http(), ids).await?;
     }
     if let Some(gid) = ctx.guild_id() {

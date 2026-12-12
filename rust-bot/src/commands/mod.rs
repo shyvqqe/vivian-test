@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod community;
 pub mod moderation;
 pub mod music;
