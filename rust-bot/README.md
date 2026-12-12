@@ -1,11 +1,11 @@
 # Vivian (`vivian.lat`) — Rust Discord Bot
 
-Полноценный Discord-бот на **Rust** (Serenity + Poise + Songbird), работающий полностью внутри Discord без необходимости запуска веб-сайта (`ENABLE_WEB=false` по умолчанию).
+Полноценный Discord-бот на **Rust** (Serenity + Poise + Songbird), работающий полностью внутри Discord без веб-сайта (`ENABLE_WEB=false` по умолчанию) и настроенный под деплой на **Fly.io**.
 
-## Возможности в Discord (41 команда, `/` и `!`)
+## Музыка и команды в Discord (41 команда, `/` и `!`)
 
-- **Музыка (Songbird + `yt-dlp`)**:
-  - Воспроизведение с YouTube, SoundCloud, прямых потоков, а также резолв треков Spotify и Яндекс.Музыки.
+- **Музыка (Songbird + `yt-dlp[default]` + Deno + `ffmpeg` + `libopus`)**:
+  - Поддержка текстового поиска на YouTube (например `/play green wet land`), прямых ссылок YouTube, SoundCloud, аудиопотоков, а также резолв треков Spotify и Яндекс.Музыки.
   - Команды: `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/seek`, `/volume`, `/loop_mode`, `/shuffle`, `/remove`, `/clear`, `/stay_247`, `/nowplaying`, `/queue`.
 - **Анти-рейд и модерация**:
   - Автодетектор массовых входов за 15 секунд с выдачей карантинной роли (`jail_role_id`) и авто-снятием по таймеру.
@@ -19,14 +19,25 @@
   - Начисление XP с кулдауном, уровни и объявления о повышении.
   - Команды: `/profile`, `/daily`, `/balance`, `/pay`, `/leaderboard`, `/set_profile`, `/wall_post`, `/friend`, `/marry`, `/divorce`, `/ask` (Gemini при наличии `GEMINI_API_KEY`).
 
-## Запуск чистого Discord-бота
+## Деплой на Fly.io
 
-1. Установите Rust (`rustup`), `ffmpeg` и `yt-dlp`.
-2. Перейдите в `rust-bot`, скопируйте `.env.example` в `.env` и укажите `DISCORD_TOKEN` (при `ENABLE_WEB=false` веб-сервер и OAuth не требуются).
-3. Запустите сборку и старт:
+В корне репозитория находится `fly.toml` для приложения `vivian-test`, который собирает `rust-bot/Dockerfile` как фоновый Discord-воркер (1 GB RAM, `deno` + `yt-dlp[default]` + `ffmpeg` + `libopus0`).
+
+1. Задайте секрет токена бота на Fly.io:
+   ```bash
+   fly secrets set DISCORD_TOKEN="ваш_токен_бота" -a vivian-test
+   ```
+2. Отправьте изменения в `main` и запустите деплой:
+   ```bash
+   fly deploy -a vivian-test
+   ```
+
+## Локальный запуск
+
+1. Установите Rust (`rustup`), `ffmpeg`, `deno`, `libopus` и `yt-dlp[default]`.
+2. Перейдите в `rust-bot`, скопируйте `.env.example` в `.env` и укажите `DISCORD_TOKEN`.
+3. Запустите:
    ```bash
    cd rust-bot
    cargo run --release
    ```
-
-При необходимости встроенный веб-дашборд на Axum можно включить переменной `ENABLE_WEB=true` (вместе с `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `SESSION_SECRET`).

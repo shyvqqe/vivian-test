@@ -66,7 +66,16 @@ pub async fn play(
     };
 
     if started_now {
-        start_playback(ctx.serenity_context(), state, guild_id, &track).await?;
+        if let Err(err) = start_playback(ctx.serenity_context(), state, guild_id, &track).await {
+            let mut map = state.music.write().await;
+            if let Some(entry) = map.get_mut(&guild_id.to_string()) {
+                entry.current = None;
+                entry.is_playing = false;
+                entry.is_paused = false;
+            }
+            ctx.say(format!("Failed to start playback: {err}")).await?;
+            return Ok(());
+        }
     }
 
     let embed = CreateEmbed::new()

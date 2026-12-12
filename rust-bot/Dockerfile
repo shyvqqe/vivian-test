@@ -1,28 +1,34 @@
-FROM node:22-slim AS web-builder
+FROM rust:1-slim-bookworm AS rust-builder
 WORKDIR /app
-COPY package.json bun.lock* package-lock.json* ./
-RUN npm install
-COPY index.html tsconfig.json vite.config.ts metadata.json ./
-COPY src ./src
-RUN npm run build
-
-FROM rust:1.83-slim-bookworm AS rust-builder
-WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev cmake make g++ && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    pkg-config \
+    libssl-dev \
+    libopus-dev \
+    && rm -rf /var/lib/apt/lists/*
 COPY rust-bot/Cargo.toml rust-bot/Cargo.lock* ./
 COPY rust-bot/src ./src
 RUN cargo build --release
 
+FROM denoland/deno:bin AS deno-bin
+
 FROM debian:bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg python3 curl && \
-    curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && \
-    chmod a+rx /usr/local/bin/yt-dlp && \
-    rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3 \
+    libopus0 \
+    ffmpeg \
+    python3 \
+    python3-pip \
+    && pip install --no-cache-dir --break-system-packages -U "yt-dlp[default]" \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=deno-bin /deno /usr/local/bin/deno
 COPY --from=rust-builder /app/target/release/vivian-bot /usr/local/bin/vivian-bot
-COPY --from=web-builder /app/dist /app/dist
-ENV FRONTEND_DIST_DIR=/app/dist
+RUN mkdir -p /app/data
 ENV DATA_DIR=/app/data
-ENV WEB_BIND_ADDR=0.0.0.0:3000
-EXPOSE 3000
+ENV ENABLE_WEB=false
+ENV YTDLP_BIN=yt-dlp
+ENV XDG_CACHE_HOME=/tmp/.cache
 CMD ["vivian-bot"]

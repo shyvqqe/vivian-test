@@ -16,6 +16,7 @@ hmac = "0.12"
 poise = "0.6"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serenity = { version = "0.12", default-features = false, features = [
@@ -29,7 +30,7 @@ serenity = { version = "0.12", default-features = false, features = [
   "voice",
 ] }
 sha2 = "0.10"
-songbird = { version = "0.4", features = ["builtin-queue", "driver", "gateway", "serenity"] }
+songbird = { version = "0.4", features = ["builtin-queue", "driver", "gateway", "rustls", "serenity"] }
 symphonia = { version = "0.5", features = ["all"] }
 tokio = { version = "1.40", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }

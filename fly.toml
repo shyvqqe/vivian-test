@@ -1,0 +1,18 @@
+app = "vivian-test"
+primary_region = "fra"
+kill_signal = "SIGINT"
+kill_timeout = "5s"
+
+[build]
+  dockerfile = "rust-bot/Dockerfile"
+
+[env]
+  DATA_DIR = "/app/data"
+  ENABLE_WEB = "false"
+  YTDLP_BIN = "yt-dlp"
+  RUST_LOG = "info,vivian_bot=info,songbird=info"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "1gb"
