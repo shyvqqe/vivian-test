@@ -1,0 +1,929 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import type {
+  AuditLogEntry,
+  GuildPayload,
+  GuildSettings,
+  GuildSummary,
+  LoopMode,
+  MusicState,
+  MusicTrack,
+  PublicProfileData,
+} from './src/types/vivian';
+import { detectMusicPlatform, MAX_SETTINGS_PATCH_KEYS } from './src/lib/vivian';
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+interface SessionRecord {
+  id: string;
+  csrf: string;
+  authenticated: boolean;
+  user: {
+    id: string;
+    username: string;
+    display_name: string;
+  };
+}
+
+const sessions = new Map<string, SessionRecord>();
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!header) return result;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const key = part.slice(0, eq).trim();
+    const val = decodeURIComponent(part.slice(eq + 1).trim());
+    if (key) result[key] = val;
+  }
+  return result;
+}
+
+function getOrCreateSession(req: express.Request, res: express.Response): SessionRecord {
+  const cookies = parseCookies(req.headers.cookie);
+  const sid = cookies['vivian_sid'];
+  if (sid && sessions.has(sid)) {
+    return sessions.get(sid)!;
+  }
+  const newId = crypto.randomUUID();
+  const record: SessionRecord = {
+    id: newId,
+    csrf: crypto.randomBytes(24).toString('hex'),
+    authenticated: true,
+    user: {
+      id: '90128471928371001',
+      username: 'elena.r',
+      display_name: 'Elena Rostova',
+    },
+  };
+  sessions.set(newId, record);
+  res.setHeader(
+    'Set-Cookie',
+    `vivian_sid=${encodeURIComponent(newId)}; Path=/; HttpOnly; SameSite=Lax`,
+  );
+  return record;
+}
+
+function createInitialGuilds(): Map<string, GuildPayload> {
+  const map = new Map<string, GuildPayload>();
+
+  map.set('108492019482710016', {
+    guild: {
+      id: '108492019482710016',
+      name: 'Nocturne Atelier',
+      member_count: 1482,
+    },
+    stats: {
+      messages: 842910,
+      tracked_members: 1124,
+      commands: 39412,
+    },
+    roles: [
+      { id: '4001', name: 'Curator', managed: false },
+      { id: '4002', name: 'Moderator', managed: false },
+      { id: '4003', name: 'Night Owl', managed: false },
+      { id: '4004', name: 'Supporter', managed: false },
+      { id: '4005', name: 'Quiet Room', managed: false },
+      { id: '4006', name: 'Vivian Bot', managed: true },
+    ],
+    channels: [
+      { id: '5001', name: 'lounge', kind: 'text' },
+      { id: '5002', name: 'introductions', kind: 'text' },
+      { id: '5003', name: 'mod-log', kind: 'text' },
+      { id: '5004', name: 'bot-commands', kind: 'text' },
+      { id: '5005', name: 'showcase', kind: 'text' },
+      { id: '5101', name: 'Listening Room', kind: 'voice' },
+      { id: '5102', name: 'Late Night Radio', kind: 'voice' },
+    ],
+    settings: {
+      leveling_enabled: true,
+      public_profiles_enabled: true,
+      music_queue_enabled: true,
+      welcome_enabled: true,
+      welcome_channel_id: '5002',
+      log_channel_id: '5003',
+      allowed_command_channel_ids: ['5004', '5001'],
+      staff_role_ids: ['4001', '4002'],
+      voice_lobby_channel_id: '5101',
+      moderate_links_enabled: true,
+      moderate_spam_enabled: true,
+      moderate_antiraid_enabled: true,
+      antiraid_join_threshold: 8,
+      jail_role_id: '4005',
+      jail_duration_minutes: 30,
+      currency_name: 'Stardust',
+      daily_reward_amount: 120,
+      xp_cooldown_seconds: 45,
+      season_style: 'Warm Obsidian',
+      daily_reset_hour: 4,
+      quiet_hours: {
+        enabled: true,
+        start_hour: 23,
+        end_hour: 7,
+      },
+      blocked_domains: ['bit.ly', 'tinyurl.com'],
+    },
+  });
+
+  map.set('209184720194810240', {
+    guild: {
+      id: '209184720194810240',
+      name: 'Velvet & Vinyl',
+      member_count: 634,
+    },
+    stats: {
+      messages: 219405,
+      tracked_members: 498,
+      commands: 18930,
+    },
+    roles: [
+      { id: '6001', name: 'Host', managed: false },
+      { id: '6002', name: 'Selector', managed: false },
+      { id: '6003', name: 'Muted', managed: false },
+      { id: '6004', name: 'Vivian', managed: true },
+    ],
+    channels: [
+      { id: '7001', name: 'listening-notes', kind: 'text' },
+      { id: '7002', name: 'arrivals', kind: 'text' },
+      { id: '7003', name: 'audit-log', kind: 'text' },
+      { id: '7101', name: 'Turntable A', kind: 'voice' },
+      { id: '7102', name: 'Turntable B', kind: 'voice' },
+    ],
+    settings: {
+      leveling_enabled: true,
+      public_profiles_enabled: true,
+      music_queue_enabled: true,
+      welcome_enabled: false,
+      welcome_channel_id: '7002',
+      log_channel_id: '7003',
+      allowed_command_channel_ids: ['7001'],
+      staff_role_ids: ['6001'],
+      voice_lobby_channel_id: '7101',
+      moderate_links_enabled: false,
+      moderate_spam_enabled: true,
+      moderate_antiraid_enabled: true,
+      antiraid_join_threshold: 6,
+      jail_role_id: '6003',
+      jail_duration_minutes: 15,
+      currency_name: 'Pressings',
+      daily_reward_amount: 85,
+      xp_cooldown_seconds: 60,
+      season_style: 'Dusty Lavender',
+      daily_reset_hour: 0,
+      quiet_hours: {
+        enabled: false,
+        start_hour: 1,
+        end_hour: 6,
+      },
+      blocked_domains: [],
+    },
+  });
+
+  map.set('310482910482910464', {
+    guild: {
+      id: '310482910482910464',
+      name: 'Quiet Study Hall',
+      member_count: 312,
+    },
+    stats: {
+      messages: 94112,
+      tracked_members: 274,
+      commands: 6240,
+    },
+    roles: [
+      { id: '8001', name: 'Proctor', managed: false },
+      { id: '8002', name: 'Scholar', managed: false },
+      { id: '8003', name: 'Timeout', managed: false },
+    ],
+    channels: [
+      { id: '9001', name: 'desk', kind: 'text' },
+      { id: '9002', name: 'check-in', kind: 'text' },
+      { id: '9003', name: 'reports', kind: 'text' },
+      { id: '9101', name: 'Silent Focus', kind: 'voice' },
+    ],
+    settings: {
+      leveling_enabled: true,
+      public_profiles_enabled: false,
+      music_queue_enabled: false,
+      welcome_enabled: true,
+      welcome_channel_id: '9002',
+      log_channel_id: '9003',
+      allowed_command_channel_ids: ['9001'],
+      staff_role_ids: ['8001'],
+      voice_lobby_channel_id: '9101',
+      moderate_links_enabled: true,
+      moderate_spam_enabled: true,
+      moderate_antiraid_enabled: true,
+      antiraid_join_threshold: 5,
+      jail_role_id: '8003',
+      jail_duration_minutes: 60,
+      currency_name: 'Tokens',
+      daily_reward_amount: 50,
+      xp_cooldown_seconds: 90,
+      season_style: 'Parchment Dark',
+      daily_reset_hour: 5,
+      quiet_hours: {
+        enabled: true,
+        start_hour: 22,
+        end_hour: 8,
+      },
+      blocked_domains: ['discord.gg'],
+    },
+  });
+
+  return map;
+}
+
+const guildsStore = createInitialGuilds();
+
+const musicStore = new Map<string, MusicState>([
+  [
+    '108492019482710016',
+    {
+      guild_id: '108492019482710016',
+      voice_channel_name: 'Listening Room',
+      is_playing: true,
+      is_paused: false,
+      stay_247: true,
+      volume: 85,
+      loop_mode: 'queue',
+      current: {
+        id: 'trk-1',
+        title: 'Green (Wet Land, 1993)',
+        artist: 'Hiroshi Yoshimura',
+        source_url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        source_platform: 'YouTube',
+        duration_seconds: 264,
+        requested_by: 'Elena Rostova',
+      },
+      queue: [
+        {
+          id: 'trk-2',
+          title: 'Midnight Tape Loop II',
+          artist: 'Marcus Vance',
+          source_url: 'https://soundcloud.com/marcus/tape-loop-ii',
+          source_platform: 'SoundCloud',
+          duration_seconds: 212,
+          requested_by: 'Marcus Vance',
+        },
+        {
+          id: 'trk-3',
+          title: 'Nocturne in E-flat',
+          artist: 'Yandex Music Session',
+          source_url: 'https://music.yandex.ru/album/100/track/200',
+          source_platform: 'Yandex Music',
+          duration_seconds: 248,
+          requested_by: 'Soren Lindqvist',
+        },
+      ],
+    },
+  ],
+  [
+    '209184720194810240',
+    {
+      guild_id: '209184720194810240',
+      voice_channel_name: 'Turntable A',
+      is_playing: true,
+      is_paused: false,
+      stay_247: false,
+      volume: 90,
+      loop_mode: 'off',
+      current: {
+        id: 'trk-4',
+        title: 'Scenery (1976 Pressing)',
+        artist: 'Ryo Fukui',
+        source_url: 'https://open.spotify.com/track/scenery',
+        source_platform: 'Spotify',
+        duration_seconds: 318,
+        requested_by: 'Elena Rostova',
+      },
+      queue: [],
+    },
+  ],
+]);
+
+const auditLogsStore = new Map<string, AuditLogEntry[]>([
+  [
+    '108492019482710016',
+    [
+      {
+        id: 'log-1',
+        action: 'antiraid_quarantine',
+        actor_name: 'Vivian Guard',
+        target_name: 'fresh_account_881',
+        reason: 'Join burst (9 joins in 15s)',
+        created_at: '2026-12-12T17:42:00Z',
+      },
+      {
+        id: 'log-2',
+        action: 'blocked_link_removed',
+        actor_name: 'Vivian Automod',
+        target_name: 'promo_bot_4',
+        reason: 'Matched blocked domain bit.ly',
+        created_at: '2026-12-12T16:15:00Z',
+      },
+      {
+        id: 'log-3',
+        action: 'jail',
+        actor_name: 'Elena Rostova',
+        target_name: 'noisy_guest',
+        reason: '30m quarantine for channel spam',
+        created_at: '2026-12-12T13:04:00Z',
+      },
+    ],
+  ],
+]);
+
+const publicProfiles: Record<string, PublicProfileData> = {
+  '108492019482710016:90128471928371001': {
+    id: '90128471928371001',
+    display_name: 'Elena Rostova',
+    avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
+    guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
+    mood: 'Calm',
+    status_text: 'Archiving ambient vinyl sets and tending the night lounge.',
+    level: 24,
+    messages: 18420,
+    total_xp: 64890,
+    friend_count: 14,
+    xp_into: 490,
+    xp_required: 600,
+    badges: ['Founding Curator', '1,000+ Hours in Voice', 'Night Owl'],
+    economy: {
+      badges: ['Night Owl', 'First Season Patron'],
+      balance: 4820,
+      currency_name: 'Stardust',
+    },
+    relationship: { id: '90128471928371002', display_name: 'Marcus Vance' },
+    friends: [
+      { id: '90128471928371002', display_name: 'Marcus Vance' },
+      { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+    ],
+    wall: [
+      {
+        id: 'w1',
+        author: { id: '90128471928371002', display_name: 'Marcus Vance' },
+        text: 'Left the new tape loop recordings in #showcase.\nLet me know if the track order flows better for tonight.',
+        likes: 9,
+        created_at: '2026-12-11T21:14:00Z',
+        comments: [
+          {
+            id: 'c1',
+            author: { id: '90128471928371001', display_name: 'Elena Rostova' },
+            text: 'Side B transitions are spotless. Queued it for 23:00.',
+            created_at: '2026-12-11T21:29:00Z',
+          },
+        ],
+      },
+      {
+        id: 'w2',
+        author: { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+        text: 'Thanks for updating the quiet hours schedule before finals week!',
+        likes: 4,
+        created_at: '2026-12-09T14:05:00Z',
+      },
+    ],
+  },
+  '108492019482710016:90128471928371002': {
+    id: '90128471928371002',
+    display_name: 'Marcus Vance',
+    avatar_url: '/src/assets/images/avatar_member_marcus_1797099017008.jpg',
+    guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
+    mood: 'Focused',
+    status_text: 'Mastering reel-to-reel loops & documenting analog synths.',
+    level: 19,
+    messages: 11204,
+    total_xp: 41320,
+    friend_count: 11,
+    xp_into: 310,
+    xp_required: 500,
+    badges: ['Tape Archivist', 'Moderator'],
+    economy: {
+      badges: ['First Season Patron'],
+      balance: 2190,
+      currency_name: 'Stardust',
+    },
+    relationship: { id: '90128471928371001', display_name: 'Elena Rostova' },
+    friends: [
+      { id: '90128471928371001', display_name: 'Elena Rostova' },
+      { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+    ],
+    wall: [
+      {
+        id: 'w3',
+        author: { id: '90128471928371001', display_name: 'Elena Rostova' },
+        text: 'Sunday listening session starts an hour earlier this week.',
+        likes: 6,
+        created_at: '2026-12-10T18:40:00Z',
+      },
+    ],
+  },
+  '108492019482710016:90128471928371003': {
+    id: '90128471928371003',
+    display_name: 'Soren Lindqvist',
+    avatar_url: '/src/assets/images/avatar_member_soren_1797099016288.jpg',
+    guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
+    mood: 'Listening',
+    status_text: 'Late winter sketchbook & warm espresso.',
+    level: 15,
+    messages: 6830,
+    total_xp: 27400,
+    friend_count: 8,
+    xp_into: 185,
+    xp_required: 400,
+    badges: ['Illustrator', 'Night Owl'],
+    economy: {
+      badges: ['Sketchbook Streak'],
+      balance: 1540,
+      currency_name: 'Stardust',
+    },
+    relationship: null,
+    friends: [
+      { id: '90128471928371001', display_name: 'Elena Rostova' },
+      { id: '90128471928371002', display_name: 'Marcus Vance' },
+    ],
+    wall: [],
+  },
+  '209184720194810240:90128471928371001': {
+    id: '90128471928371001',
+    display_name: 'Elena Rostova',
+    avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
+    guild: { id: '209184720194810240', name: 'Velvet & Vinyl' },
+    mood: 'Crate Digging',
+    status_text: '70s Japanese jazz pressings and quiet Sundays.',
+    level: 12,
+    messages: 3420,
+    total_xp: 16210,
+    friend_count: 6,
+    xp_into: 260,
+    xp_required: 350,
+    badges: ['Selector', 'Vinyl Collector'],
+    economy: {
+      badges: ['First Pressing'],
+      balance: 960,
+      currency_name: 'Pressings',
+    },
+    relationship: null,
+    friends: [{ id: '90128471928371002', display_name: 'Marcus Vance' }],
+    wall: [
+      {
+        id: 'w4',
+        author: { id: '90128471928371002', display_name: 'Marcus Vance' },
+        text: 'That Hiroshi Yoshimura reissue sounds unreal on Turntable A.',
+        likes: 5,
+        created_at: '2026-12-08T19:22:00Z',
+      },
+    ],
+  },
+};
+
+function validateAndNormalizePatch(
+  existing: GuildPayload,
+  rawPatch: Record<string, unknown>,
+): { ok: true; nextSettings: GuildSettings } | { ok: false; error: string } {
+  const keys = Object.keys(rawPatch);
+  if (keys.length === 0) {
+    return { ok: false, error: 'No settings changed.' };
+  }
+  if (keys.length > MAX_SETTINGS_PATCH_KEYS) {
+    return { ok: false, error: `Save at most ${MAX_SETTINGS_PATCH_KEYS} changed settings at a time.` };
+  }
+
+  const nextSettings: GuildSettings = { ...existing.settings };
+  const validRoleIds = new Set(existing.roles.filter((r) => !r.managed).map((r) => r.id));
+  const validChannelIds = new Set(existing.channels.map((c) => c.id));
+
+  for (const [key, val] of Object.entries(rawPatch)) {
+    if (!(key in existing.settings)) {
+      return { ok: false, error: `Unknown setting "${key}".` };
+    }
+    const currentVal = existing.settings[key];
+
+    if (typeof currentVal === 'boolean') {
+      if (typeof val !== 'boolean') {
+        return { ok: false, error: `"${key}" must be a boolean.` };
+      }
+      nextSettings[key] = val;
+      continue;
+    }
+
+    if (key.endsWith('_ids')) {
+      if (!Array.isArray(val) || !val.every((v) => typeof v === 'string')) {
+        return { ok: false, error: `"${key}" must be an array of IDs.` };
+      }
+      const allowed = key.includes('role') ? validRoleIds : validChannelIds;
+      const deduped = [...new Set(val)];
+      for (const id of deduped) {
+        if (!allowed.has(id)) {
+          return { ok: false, error: `Invalid or managed ID "${id}" for "${key}".` };
+        }
+      }
+      nextSettings[key] = deduped;
+      continue;
+    }
+
+    if (key.endsWith('_id')) {
+      if (val !== null && typeof val !== 'string') {
+        return { ok: false, error: `"${key}" must be a string ID or null.` };
+      }
+      if (typeof val === 'string' && val !== '') {
+        const allowed = key.includes('role') ? validRoleIds : validChannelIds;
+        if (!allowed.has(val)) {
+          return { ok: false, error: `Invalid or managed ID "${val}" for "${key}".` };
+        }
+        nextSettings[key] = val;
+      } else {
+        nextSettings[key] = null;
+      }
+      continue;
+    }
+
+    if (typeof currentVal === 'number') {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val)) {
+        return { ok: false, error: `"${key}" must be a whole number.` };
+      }
+      // Server-side normalization & bounds clamping
+      if (key === 'daily_reset_hour') {
+        nextSettings[key] = Math.min(23, Math.max(0, val));
+      } else if (val < 0) {
+        return { ok: false, error: `"${key}" cannot be negative.` };
+      } else {
+        nextSettings[key] = val;
+      }
+      continue;
+    }
+
+    if (Array.isArray(currentVal)) {
+      if (!Array.isArray(val)) {
+        return { ok: false, error: `"${key}" must be an array.` };
+      }
+      nextSettings[key] = val;
+      continue;
+    }
+
+    if (currentVal !== null && typeof currentVal === 'object') {
+      if (val === null || typeof val !== 'object' || Array.isArray(val)) {
+        return { ok: false, error: `"${key}" must be an object.` };
+      }
+      nextSettings[key] = val as Record<string, unknown>;
+      continue;
+    }
+
+    if (typeof val !== 'string') {
+      return { ok: false, error: `"${key}" must be text.` };
+    }
+    nextSettings[key] = val.trim();
+  }
+
+  return { ok: true, nextSettings };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '256kb' }));
+
+  app.get('/api/session', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      csrf: session.csrf,
+      user: session.user,
+    });
+  });
+
+  app.get('/auth/login', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    session.authenticated = true;
+    session.csrf = crypto.randomBytes(24).toString('hex');
+    res.redirect('/');
+  });
+
+  app.post('/auth/login', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    session.authenticated = true;
+    session.csrf = crypto.randomBytes(24).toString('hex');
+    res.json({ authenticated: true, csrf: session.csrf, user: session.user });
+  });
+
+  app.post('/auth/logout', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    const token = req.header('X-CSRF-Token');
+    if (session.authenticated && token !== session.csrf) {
+      res.status(403).json({ error: 'Invalid CSRF token.' });
+      return;
+    }
+    session.authenticated = false;
+    res.json({ ok: true });
+  });
+
+  app.get('/api/guilds', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    const guilds: GuildSummary[] = Array.from(guildsStore.values()).map((entry) => ({
+      id: entry.guild.id,
+      name: entry.guild.name,
+      member_count: entry.guild.member_count,
+    }));
+    res.json({ guilds });
+  });
+
+  app.get('/api/guilds/:id', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    const guild = guildsStore.get(req.params.id);
+    if (!guild) {
+      res.status(404).json({ error: 'Server not found or Manage Server permission missing.' });
+      return;
+    }
+    res.json(guild);
+  });
+
+  app.post('/api/guilds/:id/settings', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    const token = req.header('X-CSRF-Token');
+    if (!token || token !== session.csrf) {
+      res.status(403).json({ error: 'Security check failed (invalid CSRF token). Reload and try again.' });
+      return;
+    }
+    const existing = guildsStore.get(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Server not found or Manage Server permission missing.' });
+      return;
+    }
+    const body = req.body as { patch?: unknown } | undefined;
+    if (!body || !body.patch || typeof body.patch !== 'object' || Array.isArray(body.patch)) {
+      res.status(400).json({ error: 'Invalid settings patch payload.' });
+      return;
+    }
+    const validated = validateAndNormalizePatch(
+      existing,
+      body.patch as Record<string, unknown>,
+    );
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    existing.settings = validated.nextSettings;
+    const logs = auditLogsStore.get(req.params.id) ?? [];
+    logs.unshift({
+      id: crypto.randomUUID(),
+      action: 'settings_updated',
+      actor_name: session.user.display_name,
+      target_name: existing.guild.name,
+      reason: `Updated ${Object.keys(body.patch).length} setting(s)`,
+      created_at: new Date().toISOString(),
+    });
+    auditLogsStore.set(req.params.id, logs.slice(0, 50));
+    res.json({ settings: existing.settings });
+  });
+
+  app.get('/api/guilds/:id/logs', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    if (!guildsStore.has(req.params.id)) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    res.json({ logs: auditLogsStore.get(req.params.id) ?? [] });
+  });
+
+  app.get('/api/guilds/:id/music', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    if (!guildsStore.has(req.params.id)) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    const state =
+      musicStore.get(req.params.id) ??
+      {
+        guild_id: req.params.id,
+        voice_channel_name: null,
+        is_playing: false,
+        is_paused: false,
+        stay_247: false,
+        volume: 85,
+        loop_mode: 'off' as LoopMode,
+        current: null,
+        queue: [],
+      };
+    musicStore.set(req.params.id, state);
+    res.json(state);
+  });
+
+  app.post('/api/guilds/:id/music/action', (req, res) => {
+    const session = getOrCreateSession(req, res);
+    if (!session.authenticated) {
+      res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    const token = req.header('X-CSRF-Token');
+    if (!token || token !== session.csrf) {
+      res.status(403).json({ error: 'Invalid CSRF token.' });
+      return;
+    }
+    const guild = guildsStore.get(req.params.id);
+    if (!guild) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    if (guild.settings.music_queue_enabled === false) {
+      res.status(403).json({ error: 'Music queue is disabled in server settings.' });
+      return;
+    }
+
+    const state = musicStore.get(req.params.id) ?? {
+      guild_id: req.params.id,
+      voice_channel_name: '#Listening Room',
+      is_playing: false,
+      is_paused: false,
+      stay_247: false,
+      volume: 85,
+      loop_mode: 'off' as LoopMode,
+      current: null,
+      queue: [],
+    };
+
+    const body = (req.body ?? {}) as {
+      action?: string;
+      query?: string;
+      volume?: number;
+      loop_mode?: LoopMode;
+      track_id?: string;
+    };
+
+    switch (body.action) {
+      case 'toggle_pause':
+        if (state.current) {
+          state.is_paused = !state.is_paused;
+          state.is_playing = !state.is_paused;
+        }
+        break;
+      case 'skip':
+        if (state.loop_mode === 'queue' && state.current) {
+          state.queue.push(state.current);
+        }
+        state.current = state.queue.shift() ?? null;
+        state.is_playing = Boolean(state.current);
+        state.is_paused = false;
+        break;
+      case 'stop':
+        state.current = null;
+        state.queue = [];
+        state.is_playing = false;
+        state.is_paused = false;
+        break;
+      case 'shuffle':
+        for (let i = state.queue.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [state.queue[i], state.queue[j]] = [state.queue[j], state.queue[i]];
+        }
+        break;
+      case 'toggle_247':
+        state.stay_247 = !state.stay_247;
+        break;
+      case 'set_volume': {
+        const nextVol = Number(body.volume);
+        if (!Number.isFinite(nextVol) || nextVol < 0 || nextVol > 200) {
+          res.status(400).json({ error: 'Volume must be between 0 and 200%.' });
+          return;
+        }
+        state.volume = Math.round(nextVol);
+        break;
+      }
+      case 'set_loop':
+        if (body.loop_mode === 'off' || body.loop_mode === 'track' || body.loop_mode === 'queue') {
+          state.loop_mode = body.loop_mode;
+        }
+        break;
+      case 'enqueue': {
+        const rawQuery = typeof body.query === 'string' ? body.query.trim() : '';
+        if (!rawQuery) {
+          res.status(400).json({ error: 'Enter a track name or URL (YouTube, Spotify, Yandex Music, SoundCloud).' });
+          return;
+        }
+        const platform = detectMusicPlatform(rawQuery);
+        const cleanTitle = rawQuery.startsWith('http')
+          ? rawQuery.split('/').filter(Boolean).pop()?.slice(0, 48) || `${platform} Track`
+          : rawQuery;
+        const newTrack: MusicTrack = {
+          id: crypto.randomUUID(),
+          title: cleanTitle,
+          artist: platform,
+          source_url: rawQuery.startsWith('http') ? rawQuery : `ytsearch1:${rawQuery}`,
+          source_platform: platform,
+          duration_seconds: 185 + Math.floor(Math.random() * 140),
+          requested_by: session.user.display_name,
+        };
+        if (!state.voice_channel_name) {
+          state.voice_channel_name = '#Listening Room';
+        }
+        if (!state.current) {
+          state.current = newTrack;
+          state.is_playing = true;
+          state.is_paused = false;
+        } else {
+          state.queue.push(newTrack);
+        }
+        break;
+      }
+      case 'remove':
+        if (body.track_id) {
+          state.queue = state.queue.filter((t) => t.id !== body.track_id);
+        }
+        break;
+      case 'clear':
+        state.queue = [];
+        break;
+      default:
+        res.status(400).json({ error: 'Unknown music action.' });
+        return;
+    }
+
+    musicStore.set(req.params.id, state);
+    res.json(state);
+  });
+
+  app.get('/api/public/directory', (_req, res) => {
+    const list = Object.values(publicProfiles).map((p) => ({
+      guild_id: p.guild.id,
+      guild_name: p.guild.name,
+      member_id: p.id,
+      display_name: p.display_name,
+      level: p.level,
+      avatar_url: p.avatar_url ?? null,
+    }));
+    res.json({ profiles: list });
+  });
+
+  app.get('/api/public/guilds/:guildId/members/:memberId', (req, res) => {
+    const { guildId, memberId } = req.params;
+    const guild = guildsStore.get(guildId);
+    if (!guild) {
+      res.status(404).json({ error: 'Server not found.' });
+      return;
+    }
+    if (guild.settings.public_profiles_enabled === false) {
+      res.status(403).json({ error: 'Public profiles are disabled on this server.' });
+      return;
+    }
+    const profile = publicProfiles[`${guildId}:${memberId}`];
+    if (!profile) {
+      if (memberId === '90128471928371004') {
+        res.status(403).json({ error: 'This member has not published their public profile.' });
+        return;
+      }
+      res.status(404).json({ error: 'No public profile was found for this member ID.' });
+      return;
+    }
+    res.json(profile);
+  });
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Vivian server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

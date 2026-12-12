@@ -1,0 +1,145 @@
+import { useCallback, useEffect, useState } from 'react';
+import { apiRequest, ApiError } from './lib/api';
+import { TopBar, type AppView } from './components/TopBar';
+import { DashboardView } from './components/DashboardView';
+import { MusicView } from './components/MusicView';
+import { ProfileView } from './components/ProfileView';
+import type { SessionResponse } from './types/vivian';
+
+function readInitialRoute(): { view: AppView; guildId?: string; memberId?: string } {
+  const params = new URLSearchParams(window.location.search);
+  const pathMatch = window.location.pathname.match(
+    /^\/profile\/([1-9][0-9]{0,19})\/([1-9][0-9]{0,19})$/,
+  );
+  if (pathMatch) {
+    return { view: 'profiles', guildId: pathMatch[1], memberId: pathMatch[2] };
+  }
+  const viewParam = params.get('view');
+  const guildParam = params.get('guild') ?? undefined;
+  const memberParam = params.get('member') ?? params.get('user') ?? undefined;
+  if (viewParam === 'music') {
+    return { view: 'music', guildId: guildParam };
+  }
+  if (viewParam === 'profiles' || (guildParam && memberParam)) {
+    return { view: 'profiles', guildId: guildParam, memberId: memberParam };
+  }
+  return { view: 'dashboard', guildId: guildParam, memberId: memberParam };
+}
+
+export default function App() {
+  const initial = readInitialRoute();
+  const [activeView, setActiveView] = useState<AppView>(initial.view);
+  const [profileTarget, setProfileTarget] = useState<{ guildId?: string; memberId?: string }>({
+    guildId: initial.guildId,
+    memberId: initial.memberId,
+  });
+  const [authenticated, setAuthenticated] = useState<boolean>(true);
+  const [csrf, setCsrf] = useState<string>('');
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<SessionResponse>('/api/session')
+      .then((session) => {
+        if (!active) return;
+        setAuthenticated(true);
+        setCsrf(session.csrf);
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          setCsrf('');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleNavigate = useCallback((view: AppView) => {
+    setActiveView(view);
+    const url = new URL(window.location.href);
+    url.searchParams.set('view', view);
+    if (view !== 'profiles') {
+      url.searchParams.delete('guild');
+      url.searchParams.delete('member');
+      document.title =
+        view === 'music' ? 'Vivian — Music Queue' : 'Vivian — Community Dashboard';
+    }
+    window.history.replaceState(null, '', url.toString());
+  }, []);
+
+  const handleSignOut = async () => {
+    setAuthBusy(true);
+    try {
+      await apiRequest('/auth/logout', {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': csrf },
+      });
+      setAuthenticated(false);
+      setCsrf('');
+      setActiveView('dashboard');
+    } catch {
+      setAuthenticated(false);
+      setCsrf('');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignIn = async () => {
+    setAuthBusy(true);
+    try {
+      const result = await apiRequest<SessionResponse>('/auth/login', { method: 'POST' });
+      setAuthenticated(result.authenticated);
+      setCsrf(result.csrf);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleOpenPublicProfile = (guildId: string, memberId?: string) => {
+    setProfileTarget({
+      guildId,
+      memberId: memberId || '90128471928371001',
+    });
+    setActiveView('profiles');
+  };
+
+  return (
+    <div id="top" className="min-h-screen bg-[var(--bg)] text-[var(--ink)]">
+      <TopBar
+        activeView={activeView}
+        onNavigate={handleNavigate}
+        authenticated={authenticated}
+        onSignOut={handleSignOut}
+        onSignIn={handleSignIn}
+        authBusy={authBusy}
+      />
+
+      {activeView === 'dashboard' && (
+        <DashboardView
+          authenticated={authenticated}
+          csrf={csrf}
+          onAuthChange={(nextAuth, nextCsrf) => {
+            setAuthenticated(nextAuth);
+            if (nextCsrf !== undefined) setCsrf(nextCsrf);
+          }}
+          onOpenPublicProfile={handleOpenPublicProfile}
+        />
+      )}
+
+      {activeView === 'music' && (
+        <MusicView authenticated={authenticated} csrf={csrf} onSignIn={handleSignIn} />
+      )}
+
+      {activeView === 'profiles' && (
+        <ProfileView
+          initialGuildId={profileTarget.guildId}
+          initialMemberId={profileTarget.memberId}
+        />
+      )}
+    </div>
+  );
+}

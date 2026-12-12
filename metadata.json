@@ -1,0 +1,6 @@
+{
+  "name": "Vivian",
+  "description": "Community server dashboard and public member profiles for Vivian.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

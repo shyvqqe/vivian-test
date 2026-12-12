@@ -1,0 +1,57 @@
+use anyhow::{Context, Result};
+use std::env;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct AppConfig {
+    pub discord_token: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+    pub public_site_url: String,
+    pub web_bind_addr: String,
+    pub session_secret: Vec<u8>,
+    pub frontend_dist_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub ytdlp_bin: String,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Result<Self> {
+        let discord_token =
+            env::var("DISCORD_TOKEN").context("DISCORD_TOKEN environment variable is required")?;
+        let client_id = env::var("DISCORD_CLIENT_ID").unwrap_or_default();
+        let client_secret = env::var("DISCORD_CLIENT_SECRET").unwrap_or_default();
+        let redirect_uri = env::var("DISCORD_REDIRECT_URI")
+            .unwrap_or_else(|_| "http://localhost:3000/auth/callback".to_string());
+        let public_site_url =
+            env::var("PUBLIC_SITE_URL").unwrap_or_else(|_| "https://vivian.lat".to_string());
+        let web_bind_addr =
+            env::var("WEB_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
+
+        let secret_str = env::var("SESSION_SECRET").unwrap_or_else(|_| {
+            tracing::warn!("SESSION_SECRET is not set; generating ephemeral key for this process");
+            uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string()
+        });
+
+        let frontend_dist_dir = PathBuf::from(
+            env::var("FRONTEND_DIST_DIR").unwrap_or_else(|_| "../dist".to_string()),
+        );
+        let data_dir =
+            PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
+        let ytdlp_bin = env::var("YTDLP_BIN").unwrap_or_else(|_| "yt-dlp".to_string());
+
+        Ok(Self {
+            discord_token,
+            client_id,
+            client_secret,
+            redirect_uri,
+            public_site_url,
+            web_bind_addr,
+            session_secret: secret_str.into_bytes(),
+            frontend_dist_dir,
+            data_dir,
+            ytdlp_bin,
+        })
+    }
+}
