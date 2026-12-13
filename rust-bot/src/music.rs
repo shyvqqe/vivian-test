@@ -147,16 +147,18 @@ fn ytdlp_runtime_args() -> Vec<String> {
         "1".to_string(),
         "--js-runtimes".to_string(),
         "deno".to_string(),
+        "-S".to_string(),
+        "proto,abr".to_string(),
     ];
 
     if let Some(cookies) = &rt.cookies_path {
         args.push("--cookies".to_string());
         args.push(cookies.clone());
         args.push("--extractor-args".to_string());
-        args.push("youtube:player_client=web_safari,mweb,default".to_string());
+        args.push("youtube:player_client=default,mweb".to_string());
     } else {
         args.push("--extractor-args".to_string());
-        args.push("youtube:player_client=tv,android_vr,web_safari".to_string());
+        args.push("youtube:player_client=tv,android_vr,default".to_string());
     }
 
     if let Some(proxy) = &rt.proxy {
@@ -332,7 +334,7 @@ async fn query_ytdlp(
         "--dump-single-json".to_string(),
         "--quiet".to_string(),
         "-f".to_string(),
-        "ba/bestaudio/best".to_string(),
+        "ba[protocol!*=m3u8][acodec^=opus]/ba[protocol!*=m3u8]/ba/bestaudio/best".to_string(),
         target.to_string(),
     ]);
 
@@ -396,6 +398,14 @@ async fn query_ytdlp(
         .get("protocol")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+
+    tracing::info!(
+        "Resolved '{}' via {} (protocol={:?}, direct_stream={})",
+        title,
+        source_platform,
+        protocol,
+        stream_url.is_some()
+    );
 
     Ok(ParsedMetadata {
         title,
