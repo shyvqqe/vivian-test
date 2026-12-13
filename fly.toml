@@ -1,18 +1,31 @@
-app = "vivian-test"
-primary_region = "fra"
-kill_signal = "SIGINT"
-kill_timeout = "5s"
+# fly.toml app configuration file generated for vivian-test-4dmsjw on 2026-12-13T18:57:12Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = 'vivian-test-4dmsjw'
+primary_region = 'iad'
+kill_signal = 'SIGINT'
+kill_timeout = '5s'
 
 [build]
-  dockerfile = "rust-bot/Dockerfile"
+  dockerfile = 'rust-bot/Dockerfile'
 
 [env]
-  DATA_DIR = "/app/data"
-  ENABLE_WEB = "false"
-  YTDLP_BIN = "yt-dlp"
-  RUST_LOG = "info,vivian_bot=info,songbird=info"
+  DATA_DIR = '/app/data'
+  ENABLE_WEB = 'false'
+  RUST_LOG = 'info,vivian_bot=info,songbird=info'
+  YTDLP_BIN = 'yt-dlp'
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ['app']
 
 [[vm]]
-  cpu_kind = "shared"
+  memory = '256mb'
+  cpu_kind = 'shared'
   cpus = 1
-  memory = "1gb"
