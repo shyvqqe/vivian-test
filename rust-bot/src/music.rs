@@ -60,7 +60,7 @@ async fn resolve_external_title(
             &[("url", normalized.as_str())],
         )
         .ok()?;
-        let resp = client.get(endpoint).send().await.ok()?;
+        let resp = client.get(endpoint.as_str()).send().await.ok()?;
         if resp.status().is_success() {
             let data = resp.json::<SpotifyOEmbed>().await.ok()?;
             let title = data.title?;
@@ -175,8 +175,8 @@ async fn search_via_songbird(
     platform_label: &str,
 ) -> Option<ParsedMetadata> {
     let mut ytdl = YoutubeDl::new_search(client.clone(), query.to_string());
-    let mut results = ytdl.search(Some(1)).await.ok()?;
-    let meta = results.next()?;
+    let results = ytdl.search(Some(1)).await.ok()?;
+    let meta = results.into_iter().next()?;
     let source_url = meta
         .source_url
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;

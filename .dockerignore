@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+data/
+.playwright-cli/
+.aistudio/
+public/
+rust-bot/target/
+.git/
+.DS_Store
+*.log
+.env*
+!.env.example
