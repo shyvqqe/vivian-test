@@ -29,6 +29,7 @@ COPY --from=rust-builder /app/target/release/vivian-bot /usr/local/bin/vivian-bo
 RUN mkdir -p /app/data
 ENV DATA_DIR=/app/data
 ENV ENABLE_WEB=false
+ENV PORT=8080
 ENV YTDLP_BIN=yt-dlp
 ENV XDG_CACHE_HOME=/tmp/.cache
 CMD ["vivian-bot"]

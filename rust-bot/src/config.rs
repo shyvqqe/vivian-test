@@ -32,8 +32,9 @@ impl AppConfig {
             .unwrap_or_else(|_| "http://localhost:3000/auth/callback".to_string());
         let public_site_url =
             env::var("PUBLIC_SITE_URL").unwrap_or_else(|_| "https://vivian.lat".to_string());
+        let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
         let web_bind_addr =
-            env::var("WEB_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
+            env::var("WEB_BIND_ADDR").unwrap_or_else(|_| format!("0.0.0.0:{port}"));
 
         let secret_str = env::var("SESSION_SECRET").unwrap_or_else(|_| {
             uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string()

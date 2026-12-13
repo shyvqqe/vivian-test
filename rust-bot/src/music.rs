@@ -2,13 +2,170 @@ use crate::models::{LoopMode, MusicState, MusicTrack};
 use crate::store::BotState;
 use anyhow::{anyhow, Result};
 use poise::serenity_prelude::{self as serenity, ChannelId, GuildId};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
-use songbird::input::{Compose, YoutubeDl};
+use songbird::input::{HttpRequest, YoutubeDl};
 use songbird::Songbird;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio::sync::RwLock;
+
+const YTDLP_TIMEOUT_SECS: u64 = 14;
+const STREAM_CACHE_TTL_SECS: u64 = 900;
+
+#[derive(Clone)]
+struct CachedStream {
+    url: String,
+    headers: Vec<(String, String)>,
+    content_length: Option<u64>,
+    protocol: Option<String>,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
+struct YtdlpRuntime {
+    cookies_path: Option<String>,
+    proxy: Option<String>,
+}
+
+static YTDLP_RUNTIME: OnceLock<YtdlpRuntime> = OnceLock::new();
+static STREAM_CACHE: OnceLock<RwLock<HashMap<String, CachedStream>>> = OnceLock::new();
+
+fn stream_cache() -> &'static RwLock<HashMap<String, CachedStream>> {
+    STREAM_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn decode_base64_str(input: &str) -> Option<Vec<u8>> {
+    let mut cleaned = Vec::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if !b.is_ascii_whitespace() {
+            cleaned.push(b);
+        }
+    }
+    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+        return None;
+    }
+
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn init_ytdlp_runtime() {
+    let _ = YTDLP_RUNTIME.get_or_init(|| {
+        let mut cookies_path = std::env::var("YTDLP_COOKIES_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && std::path::Path::new(v).exists());
+
+        if cookies_path.is_none() {
+            let target_path = "/tmp/yt-cookies.txt";
+            if let Ok(b64) = std::env::var("YTDLP_COOKIES_B64") {
+                let trimmed = b64.trim();
+                if !trimmed.is_empty() {
+                    if let Some(decoded) = decode_base64_str(trimmed) {
+                        if std::fs::write(target_path, decoded).is_ok() {
+                            cookies_path = Some(target_path.to_string());
+                        }
+                    } else {
+                        tracing::warn!("YTDLP_COOKIES_B64 is not valid base64");
+                    }
+                }
+            } else if let Ok(raw) = std::env::var("YTDLP_COOKIES") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let normalized = trimmed.replace("\\n", "\n");
+                    if std::fs::write(target_path, normalized.as_bytes()).is_ok() {
+                        cookies_path = Some(target_path.to_string());
+                    }
+                }
+            }
+        }
+
+        let proxy = std::env::var("YTDLP_PROXY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        if cookies_path.is_some() {
+            tracing::info!("yt-dlp cookies configured");
+        }
+        if proxy.is_some() {
+            tracing::info!("yt-dlp proxy configured");
+        }
+
+        YtdlpRuntime {
+            cookies_path,
+            proxy,
+        }
+    });
+}
+
+fn ytdlp_runtime() -> &'static YtdlpRuntime {
+    YTDLP_RUNTIME.get_or_init(|| YtdlpRuntime {
+        cookies_path: None,
+        proxy: None,
+    })
+}
+
+fn ytdlp_runtime_args() -> Vec<String> {
+    let rt = ytdlp_runtime();
+    let mut args = vec![
+        "-4".to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--socket-timeout".to_string(),
+        "8".to_string(),
+        "--retries".to_string(),
+        "1".to_string(),
+        "--js-runtimes".to_string(),
+        "deno".to_string(),
+    ];
+
+    if let Some(cookies) = &rt.cookies_path {
+        args.push("--cookies".to_string());
+        args.push(cookies.clone());
+        args.push("--extractor-args".to_string());
+        args.push("youtube:player_client=web_safari,mweb,default".to_string());
+    } else {
+        args.push("--extractor-args".to_string());
+        args.push("youtube:player_client=tv,android_vr,web_safari".to_string());
+    }
+
+    if let Some(proxy) = &rt.proxy {
+        args.push("--proxy".to_string());
+        args.push(proxy.clone());
+    }
+
+    args
+}
 
 #[derive(Deserialize)]
 struct SpotifyOEmbed {
@@ -22,6 +179,10 @@ struct ParsedMetadata {
     source_url: String,
     source_platform: String,
     duration_seconds: u64,
+    stream_url: Option<String>,
+    stream_headers: Vec<(String, String)>,
+    content_length: Option<u64>,
+    protocol: Option<String>,
 }
 
 pub fn detect_platform(query_or_url: &str) -> &'static str {
@@ -111,31 +272,97 @@ fn extract_ytdlp_entry(root: &Value) -> Option<&Value> {
     }
 }
 
-async fn query_ytdlp(ytdlp_bin: &str, target: &str, fallback_platform: &str) -> Option<ParsedMetadata> {
-    let output = Command::new(ytdlp_bin)
-        .args([
-            "--dump-single-json",
-            "--no-playlist",
-            "--no-warnings",
-            "--quiet",
-            target,
-        ])
-        .output()
+fn extract_stream_headers(entry: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let header_obj = entry
+        .get("http_headers")
+        .or_else(|| {
+            entry
+                .get("requested_downloads")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|d| d.get("http_headers"))
+        })
+        .and_then(|v| v.as_object());
+
+    if let Some(map) = header_obj {
+        for (k, v) in map {
+            if let Some(val_str) = v.as_str() {
+                out.push((k.clone(), val_str.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn extract_stream_url(entry: &Value) -> Option<String> {
+    let candidate = entry
+        .get("url")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            entry
+                .get("requested_downloads")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|d| d.get("url"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            entry
+                .get("requested_formats")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|d| d.get("url"))
+                .and_then(|v| v.as_str())
+        })?;
+    if candidate.starts_with("http://") || candidate.starts_with("https://") {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+async fn query_ytdlp(
+    ytdlp_bin: &str,
+    target: &str,
+    fallback_platform: &str,
+) -> std::result::Result<ParsedMetadata, String> {
+    let mut args = ytdlp_runtime_args();
+    args.extend([
+        "--dump-single-json".to_string(),
+        "--quiet".to_string(),
+        "-f".to_string(),
+        "ba/bestaudio/best".to_string(),
+        target.to_string(),
+    ]);
+
+    let fut = Command::new(ytdlp_bin).args(&args).output();
+    let output = tokio::time::timeout(Duration::from_secs(YTDLP_TIMEOUT_SECS), fut)
         .await
-        .ok()?;
+        .map_err(|_| format!("yt-dlp timed out after {YTDLP_TIMEOUT_SECS}s"))?
+        .map_err(|e| format!("failed to start yt-dlp: {e}"))?;
+
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!("yt-dlp metadata lookup failed for {target}: {stderr}");
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        tracing::warn!("yt-dlp lookup failed for {target}: {stderr}");
+        return Err(if stderr.is_empty() {
+            "yt-dlp exited with an error".to_string()
+        } else {
+            stderr
+        });
     }
 
-    let root: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let entry = extract_ytdlp_entry(&root)?;
+    let root: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid yt-dlp json output: {e}"))?;
+    let entry =
+        extract_ytdlp_entry(&root).ok_or_else(|| "no matching tracks found".to_string())?;
     let source_url = entry
         .get("webpage_url")
+        .or_else(|| entry.get("original_url"))
         .or_else(|| entry.get("url"))
         .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .ok_or_else(|| "track URL missing from yt-dlp result".to_string())?
         .to_string();
     let title = entry
         .get("title")
@@ -159,44 +386,115 @@ async fn query_ytdlp(ytdlp_bin: &str, target: &str, fallback_platform: &str) -> 
         .and_then(|v| v.as_f64())
         .unwrap_or(180.0)
         .max(0.0) as u64;
+    let stream_url = extract_stream_url(entry);
+    let stream_headers = extract_stream_headers(entry);
+    let content_length = entry
+        .get("filesize")
+        .or_else(|| entry.get("filesize_approx"))
+        .and_then(|v| v.as_u64());
+    let protocol = entry
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
 
-    Some(ParsedMetadata {
+    Ok(ParsedMetadata {
         title,
         artist,
         source_url,
         source_platform,
         duration_seconds,
+        stream_url,
+        stream_headers,
+        content_length,
+        protocol,
     })
 }
 
-async fn search_via_songbird(
-    client: &reqwest::Client,
-    query: &str,
-    platform_label: &str,
-) -> Option<ParsedMetadata> {
-    let mut ytdl = YoutubeDl::new_search(client.clone(), query.to_string());
-    let results = ytdl.search(Some(1)).await.ok()?;
-    let meta = results.into_iter().next()?;
-    let source_url = meta
-        .source_url
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
-    let title = meta
-        .title
-        .or(meta.track)
-        .unwrap_or_else(|| query.to_string());
-    let artist = meta
-        .artist
-        .or(meta.channel)
-        .unwrap_or_else(|| platform_label.to_string());
-    let duration_seconds = meta.duration.map(|d| d.as_secs()).unwrap_or(180);
+async fn cache_stream_and_build_track(
+    meta: ParsedMetadata,
+    title_override: Option<String>,
+    platform_override: Option<String>,
+    requested_by: &str,
+) -> MusicTrack {
+    let track_id = uuid::Uuid::new_v4().to_string();
+    if let Some(stream_url) = meta.stream_url {
+        let mut cache = stream_cache().write().await;
+        if cache.len() > 256 {
+            cache.retain(|_, v| v.cached_at.elapsed().as_secs() < STREAM_CACHE_TTL_SECS);
+        }
+        cache.insert(
+            track_id.clone(),
+            CachedStream {
+                url: stream_url,
+                headers: meta.stream_headers,
+                content_length: meta.content_length,
+                protocol: meta.protocol,
+                cached_at: Instant::now(),
+            },
+        );
+    }
 
-    Some(ParsedMetadata {
-        title,
-        artist,
-        source_url,
-        source_platform: platform_label.to_string(),
-        duration_seconds,
-    })
+    MusicTrack {
+        id: track_id,
+        title: title_override.unwrap_or(meta.title),
+        artist: meta.artist,
+        source_url: meta.source_url,
+        source_platform: platform_override.unwrap_or(meta.source_platform),
+        duration_seconds: meta.duration_seconds,
+        requested_by: requested_by.to_string(),
+    }
+}
+
+fn is_youtube_bot_check(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("confirm you")
+        || lower.contains("not a bot")
+        || lower.contains("sign in")
+        || lower.contains("cookies")
+}
+
+async fn search_youtube_with_soundcloud_fallback(
+    ytdlp_bin: &str,
+    search_term: &str,
+    requested_by: &str,
+    platform_label: Option<&str>,
+) -> Result<MusicTrack> {
+    let yt_query = format!("ytsearch1:{search_term}");
+    match query_ytdlp(ytdlp_bin, &yt_query, "YouTube").await {
+        Ok(meta) => {
+            Ok(cache_stream_and_build_track(
+                meta,
+                None,
+                platform_label.map(|p| p.to_string()),
+                requested_by,
+            )
+            .await)
+        }
+        Err(yt_err) => {
+            let sc_query = format!("scsearch1:{search_term}");
+            if let Ok(sc_meta) = query_ytdlp(ytdlp_bin, &sc_query, "SoundCloud").await {
+                let label = if is_youtube_bot_check(&yt_err) {
+                    "SoundCloud (YouTube fallback)"
+                } else {
+                    "SoundCloud"
+                };
+                return Ok(cache_stream_and_build_track(
+                    sc_meta,
+                    None,
+                    Some(label.to_string()),
+                    requested_by,
+                )
+                .await);
+            }
+
+            if is_youtube_bot_check(&yt_err) {
+                return Err(anyhow!(
+                    "YouTube заблокировал IP сервера (нужны cookies: добавьте YTDLP_COOKIES_B64 в секреты Fly.io), и запасной поиск не дал результатов."
+                ));
+            }
+            Err(anyhow!("Не удалось найти трек: {yt_err}"))
+        }
+    }
 }
 
 pub async fn resolve_track_metadata(
@@ -206,120 +504,46 @@ pub async fn resolve_track_metadata(
     requested_by: &str,
 ) -> Result<MusicTrack> {
     let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Введите название трека или ссылку."));
+    }
     let platform = detect_platform(trimmed);
 
     if platform == "Spotify" || platform == "Yandex Music" {
         if let Some(resolved_title) = resolve_external_title(client, trimmed, platform).await {
-            if let Some(meta) = search_via_songbird(client, &resolved_title, platform).await {
-                return Ok(MusicTrack {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    title: resolved_title,
-                    artist: meta.artist,
-                    source_url: meta.source_url,
-                    source_platform: platform.to_string(),
-                    duration_seconds: meta.duration_seconds,
-                    requested_by: requested_by.to_string(),
-                });
-            }
-            let yt_query = format!("ytsearch1:{resolved_title}");
-            if let Some(meta) = query_ytdlp(ytdlp_bin, &yt_query, platform).await {
-                return Ok(MusicTrack {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    title: resolved_title,
-                    artist: meta.artist,
-                    source_url: meta.source_url,
-                    source_platform: platform.to_string(),
-                    duration_seconds: meta.duration_seconds,
-                    requested_by: requested_by.to_string(),
-                });
-            }
-            return Ok(MusicTrack {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: resolved_title,
-                artist: platform.to_string(),
-                source_url: yt_query,
-                source_platform: platform.to_string(),
-                duration_seconds: 180,
-                requested_by: requested_by.to_string(),
-            });
+            return search_youtube_with_soundcloud_fallback(
+                ytdlp_bin,
+                &resolved_title,
+                requested_by,
+                Some(platform),
+            )
+            .await;
         }
+        return Err(anyhow!(
+            "Не удалось прочитать название трека из ссылки {platform}. Попробуйте отправить название песни текстом."
+        ));
     }
 
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let mut ytdl = YoutubeDl::new(client.clone(), trimmed.to_string());
-        if let Ok(meta) = ytdl.aux_metadata().await {
-            return Ok(MusicTrack {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: meta
-                    .title
-                    .or(meta.track)
-                    .unwrap_or_else(|| trimmed.to_string()),
-                artist: meta
-                    .artist
-                    .or(meta.channel)
-                    .unwrap_or_else(|| platform.to_string()),
-                source_url: meta.source_url.unwrap_or_else(|| trimmed.to_string()),
-                source_platform: platform.to_string(),
-                duration_seconds: meta.duration.map(|d| d.as_secs()).unwrap_or(180),
-                requested_by: requested_by.to_string(),
-            });
-        }
-        if let Some(meta) = query_ytdlp(ytdlp_bin, trimmed, platform).await {
-            return Ok(MusicTrack {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: meta.title,
-                artist: meta.artist,
-                source_url: meta.source_url,
-                source_platform: meta.source_platform,
-                duration_seconds: meta.duration_seconds,
-                requested_by: requested_by.to_string(),
-            });
-        }
-        return Ok(MusicTrack {
-            id: uuid::Uuid::new_v4().to_string(),
-            title: trimmed.to_string(),
-            artist: platform.to_string(),
-            source_url: trimmed.to_string(),
-            source_platform: platform.to_string(),
-            duration_seconds: 180,
-            requested_by: requested_by.to_string(),
-        });
+        return match query_ytdlp(ytdlp_bin, trimmed, platform).await {
+            Ok(meta) => {
+                Ok(
+                    cache_stream_and_build_track(meta, None, None, requested_by).await,
+                )
+            }
+            Err(err) => {
+                if is_youtube_bot_check(&err) {
+                    Err(anyhow!(
+                        "YouTube требует cookies на этом сервере (Sign in to confirm you're not a bot). Добавьте YTDLP_COOKIES_B64 в секреты Fly.io или отправьте название трека текстом."
+                    ))
+                } else {
+                    Err(anyhow!("Не удалось загрузить трек по ссылке: {err}"))
+                }
+            }
+        };
     }
 
-    if let Some(meta) = search_via_songbird(client, trimmed, "YouTube").await {
-        return Ok(MusicTrack {
-            id: uuid::Uuid::new_v4().to_string(),
-            title: meta.title,
-            artist: meta.artist,
-            source_url: meta.source_url,
-            source_platform: meta.source_platform,
-            duration_seconds: meta.duration_seconds,
-            requested_by: requested_by.to_string(),
-        });
-    }
-
-    let yt_query = format!("ytsearch1:{trimmed}");
-    if let Some(meta) = query_ytdlp(ytdlp_bin, &yt_query, "YouTube").await {
-        return Ok(MusicTrack {
-            id: uuid::Uuid::new_v4().to_string(),
-            title: meta.title,
-            artist: meta.artist,
-            source_url: meta.source_url,
-            source_platform: meta.source_platform,
-            duration_seconds: meta.duration_seconds,
-            requested_by: requested_by.to_string(),
-        });
-    }
-
-    Ok(MusicTrack {
-        id: uuid::Uuid::new_v4().to_string(),
-        title: trimmed.to_string(),
-        artist: "YouTube".to_string(),
-        source_url: yt_query,
-        source_platform: "YouTube".to_string(),
-        duration_seconds: 180,
-        requested_by: requested_by.to_string(),
-    })
+    search_youtube_with_soundcloud_fallback(ytdlp_bin, trimmed, requested_by, None).await
 }
 
 struct TrackEndNotifier {
@@ -394,6 +618,24 @@ impl VoiceEventHandler for TrackEndNotifier {
     }
 }
 
+async fn join_with_retry(
+    manager: &Arc<Songbird>,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> Result<Arc<tokio::sync::Mutex<songbird::Call>>> {
+    match manager.join(guild_id, channel_id).await {
+        Ok(lock) => Ok(lock),
+        Err(first_err) => {
+            tracing::warn!("First voice join attempt failed ({first_err}), retrying once...");
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            manager
+                .join(guild_id, channel_id)
+                .await
+                .map_err(|err| anyhow!("failed to join voice channel: {err}"))
+        }
+    }
+}
+
 pub async fn ensure_voice_connection(
     ctx: &serenity::Context,
     state: &BotState,
@@ -407,10 +649,10 @@ pub async fn ensure_voice_connection(
     if let Some(existing_lock) = manager.get(guild_id) {
         let current_ch = existing_lock.lock().await.current_channel();
         if current_ch.map(|c| c.0.get()) != Some(channel_id.get()) {
-            manager.join(guild_id, channel_id).await?;
+            join_with_retry(&manager, guild_id, channel_id).await?;
         }
     } else {
-        let handler_lock = manager.join(guild_id, channel_id).await?;
+        let handler_lock = join_with_retry(&manager, guild_id, channel_id).await?;
         let mut handler = handler_lock.lock().await;
         handler.add_global_event(
             Event::Track(TrackEvent::End),
@@ -443,17 +685,56 @@ pub async fn start_playback_with_manager(
             .unwrap_or(0.85)
     };
 
-    let src = if let Some(search_query) = track.source_url.strip_prefix("ytsearch1:") {
-        YoutubeDl::new_search(state.http_client.clone(), search_query.to_string())
-    } else if !track.source_url.starts_with("http://") && !track.source_url.starts_with("https://")
-    {
-        YoutubeDl::new_search(state.http_client.clone(), track.source_url.clone())
+    let cached_stream = {
+        let cache = stream_cache().read().await;
+        cache.get(&track.id).and_then(|item| {
+            if item.cached_at.elapsed().as_secs() < STREAM_CACHE_TTL_SECS
+                && !matches!(
+                    item.protocol.as_deref(),
+                    Some("m3u8_native") | Some("m3u8")
+                )
+            {
+                Some(item.clone())
+            } else {
+                None
+            }
+        })
+    };
+
+    let input: songbird::input::Input = if let Some(cached) = cached_stream {
+        let mut headers = HeaderMap::new();
+        for (k, v) in cached.headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
+        let mut req = HttpRequest::new_with_headers(state.http_client.clone(), cached.url, headers);
+        req.content_length = cached.content_length;
+        req.into()
     } else {
-        YoutubeDl::new(state.http_client.clone(), track.source_url.clone())
+        let extra_args = ytdlp_runtime_args();
+        if let Some(search_query) = track.source_url.strip_prefix("ytsearch1:") {
+            YoutubeDl::new_search(state.http_client.clone(), search_query.to_string())
+                .user_args(extra_args)
+                .into()
+        } else if !track.source_url.starts_with("http://")
+            && !track.source_url.starts_with("https://")
+        {
+            YoutubeDl::new_search(state.http_client.clone(), track.source_url.clone())
+                .user_args(extra_args)
+                .into()
+        } else {
+            YoutubeDl::new(state.http_client.clone(), track.source_url.clone())
+                .user_args(extra_args)
+                .into()
+        }
     };
 
     let mut handler = handler_lock.lock().await;
-    let handle = handler.play_only_input(src.into());
+    let handle = handler.play_only_input(input);
     let _ = handle.set_volume(volume_scalar);
     state
         .track_handles

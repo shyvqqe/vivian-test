@@ -34,14 +34,15 @@ pub async fn play(
         return Ok(());
     }
 
-    ensure_voice_connection(ctx.serenity_context(), state, guild_id, voice_channel_id).await?;
-    let track = resolve_track_metadata(
-        &state.http_client,
-        &config.ytdlp_bin,
-        &query,
-        &ctx.author().name,
-    )
-    .await?;
+    let (_, track) = tokio::try_join!(
+        ensure_voice_connection(ctx.serenity_context(), state, guild_id, voice_channel_id),
+        resolve_track_metadata(
+            &state.http_client,
+            &config.ytdlp_bin,
+            &query,
+            &ctx.author().name,
+        )
+    )?;
 
     let channel_name = ctx
         .guild()

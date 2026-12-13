@@ -9,6 +9,7 @@ kill_timeout = "5s"
 [env]
   DATA_DIR = "/app/data"
   ENABLE_WEB = "false"
+  PORT = "8080"
   YTDLP_BIN = "yt-dlp"
   RUST_LOG = "info,vivian_bot=info,songbird=info"
 

@@ -27,7 +27,11 @@
    ```bash
    fly secrets set DISCORD_TOKEN="ваш_токен_бота" -a vivian-test
    ```
-2. Отправьте изменения в `main` и запустите деплой:
+2. Для обхода проверки YouTube («Sign in to confirm you're not a bot») на облачном IP экспортируйте cookies YouTube в файл `cookies.txt` (из чистого браузера/аккаунта) и сохраните в секреты Fly.io:
+   ```bash
+   fly secrets set YTDLP_COOKIES_B64="$(base64 -w0 cookies.txt)" -a vivian-test
+   ```
+3. Отправьте изменения в `main` и запустите деплой:
    ```bash
    fly deploy -a vivian-test
    ```

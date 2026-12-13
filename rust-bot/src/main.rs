@@ -23,18 +23,29 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = AppConfig::from_env()?;
+    music::init_ytdlp_runtime();
     let state = BotState::load(&config.data_dir).await?;
 
+    let listener = tokio::net::TcpListener::bind(&config.web_bind_addr).await?;
     if config.enable_web {
         let web_state = web::WebState {
             bot: state.clone(),
             config: config.clone(),
         };
-        let listener = tokio::net::TcpListener::bind(&config.web_bind_addr).await?;
         tracing::info!("Vivian web API listening on {}", config.web_bind_addr);
         tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, web::build_router(web_state)).await {
                 tracing::error!("Axum web server stopped: {err}");
+            }
+        });
+    } else {
+        tracing::info!("Vivian health endpoint listening on {}", config.web_bind_addr);
+        tokio::spawn(async move {
+            let health_router = axum::Router::new()
+                .route("/", axum::routing::get(|| async { "ok" }))
+                .route("/healthz", axum::routing::get(|| async { "ok" }));
+            if let Err(err) = axum::serve(listener, health_router).await {
+                tracing::error!("Health server stopped: {err}");
             }
         });
     }
