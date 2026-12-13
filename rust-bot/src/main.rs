@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = AppConfig::from_env()?;
-    music::init_ytdlp_runtime();
+    music::init_ytdlp_runtime(&config.ytdlp_bin);
     music::spawn_ytdlp_warmup(config.ytdlp_bin.clone());
     let state = BotState::load(&config.data_dir).await?;
 
