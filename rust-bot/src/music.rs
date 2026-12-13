@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::RwLock;
 
-const YTDLP_TIMEOUT_SECS: u64 = 14;
+const YTDLP_TIMEOUT_SECS: u64 = 35;
 const STREAM_CACHE_TTL_SECS: u64 = 900;
 
 #[derive(Clone)]
@@ -135,30 +135,32 @@ fn ytdlp_runtime() -> &'static YtdlpRuntime {
     })
 }
 
-fn ytdlp_runtime_args() -> Vec<String> {
+fn ytdlp_runtime_args(with_youtube_opts: bool) -> Vec<String> {
     let rt = ytdlp_runtime();
     let mut args = vec![
         "-4".to_string(),
         "--no-playlist".to_string(),
         "--no-warnings".to_string(),
         "--socket-timeout".to_string(),
-        "8".to_string(),
+        "10".to_string(),
         "--retries".to_string(),
         "1".to_string(),
-        "--js-runtimes".to_string(),
-        "deno".to_string(),
         "-S".to_string(),
         "proto,abr".to_string(),
     ];
 
-    if let Some(cookies) = &rt.cookies_path {
-        args.push("--cookies".to_string());
-        args.push(cookies.clone());
-        args.push("--extractor-args".to_string());
-        args.push("youtube:player_client=default,mweb".to_string());
-    } else {
-        args.push("--extractor-args".to_string());
-        args.push("youtube:player_client=tv,android_vr,default".to_string());
+    if with_youtube_opts {
+        args.push("--js-runtimes".to_string());
+        args.push("deno".to_string());
+        if let Some(cookies) = &rt.cookies_path {
+            args.push("--cookies".to_string());
+            args.push(cookies.clone());
+            args.push("--extractor-args".to_string());
+            args.push("youtube:player_client=default".to_string());
+        } else {
+            args.push("--extractor-args".to_string());
+            args.push("youtube:player_client=tv,android_vr,default".to_string());
+        }
     }
 
     if let Some(proxy) = &rt.proxy {
@@ -167,6 +169,36 @@ fn ytdlp_runtime_args() -> Vec<String> {
     }
 
     args
+}
+
+pub fn spawn_ytdlp_warmup(ytdlp_bin: String) {
+    tokio::spawn(async move {
+        let mut args = ytdlp_runtime_args(true);
+        args.extend([
+            "--simulate".to_string(),
+            "--quiet".to_string(),
+            "-f".to_string(),
+            "ba[protocol!*=m3u8]/ba".to_string(),
+            "ytsearch1:lofi".to_string(),
+        ]);
+        let mut cmd = Command::new(&ytdlp_bin);
+        cmd.args(&args).kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(45), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                tracing::info!("yt-dlp and Deno cache warmed up");
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                tracing::warn!("yt-dlp warm-up finished with non-zero status: {stderr}");
+            }
+            Ok(Err(err)) => {
+                tracing::warn!("yt-dlp warm-up failed to launch: {err}");
+            }
+            Err(_) => {
+                tracing::warn!("yt-dlp warm-up timed out after 45s");
+            }
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -329,7 +361,9 @@ async fn query_ytdlp(
     target: &str,
     fallback_platform: &str,
 ) -> std::result::Result<ParsedMetadata, String> {
-    let mut args = ytdlp_runtime_args();
+    let is_soundcloud =
+        target.starts_with("scsearch") || target.to_lowercase().contains("soundcloud.com");
+    let mut args = ytdlp_runtime_args(!is_soundcloud);
     args.extend([
         "--dump-single-json".to_string(),
         "--quiet".to_string(),
@@ -338,7 +372,9 @@ async fn query_ytdlp(
         target.to_string(),
     ]);
 
-    let fut = Command::new(ytdlp_bin).args(&args).output();
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args(&args).kill_on_drop(true);
+    let fut = cmd.output();
     let output = tokio::time::timeout(Duration::from_secs(YTDLP_TIMEOUT_SECS), fut)
         .await
         .map_err(|_| format!("yt-dlp timed out after {YTDLP_TIMEOUT_SECS}s"))?
@@ -725,7 +761,9 @@ pub async fn start_playback_with_manager(
         req.content_length = cached.content_length;
         req.into()
     } else {
-        let extra_args = ytdlp_runtime_args();
+        let is_soundcloud = track.source_url.starts_with("scsearch")
+            || track.source_url.to_lowercase().contains("soundcloud.com");
+        let extra_args = ytdlp_runtime_args(!is_soundcloud);
         if let Some(search_query) = track.source_url.strip_prefix("ytsearch1:") {
             YoutubeDl::new_search(state.http_client.clone(), search_query.to_string())
                 .user_args(extra_args)

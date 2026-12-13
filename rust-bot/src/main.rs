@@ -24,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
 
     let config = AppConfig::from_env()?;
     music::init_ytdlp_runtime();
+    music::spawn_ytdlp_warmup(config.ytdlp_bin.clone());
     let state = BotState::load(&config.data_dir).await?;
 
     let listener = tokio::net::TcpListener::bind(&config.web_bind_addr).await?;
