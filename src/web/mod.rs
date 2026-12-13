@@ -1,1461 +1,1168 @@
-use axum::{
-    body::Body,
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-    Json, Router,
+use crate::config::AppConfig;
+use crate::models::{
+    DiscordChannelStub, DiscordRoleStub, GuildSettings, LoopMode, MemberRecord, MemberStub,
+    MusicState, MusicTrack, WallPost, MAX_SETTINGS_PATCH_KEYS,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use crate::music::{detect_platform, resolve_track_metadata, start_playback_with_manager};
+use crate::store::BotState;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Redirect};
+use axum::routing::{get, post};
+use axum::Router;
+use chrono::Utc;
 use hmac::{Hmac, Mac};
-use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::{HashMap, VecDeque},
-    env,
-    net::SocketAddr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant},
-};
-use tokio::sync::RwLock;
-use tracing::{info, warn};
-
-use crate::{config::Config, storage::Store};
-
-mod legal;
+use poise::serenity_prelude::{ChannelType, GuildId, GuildPagination};
+use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use tower_http::services::{ServeDir, ServeFile};
 
 type HmacSha256 = Hmac<Sha256>;
-type WebResult<T> = std::result::Result<T, WebError>;
 
 #[derive(Clone)]
-struct WebState {
-    store: Store,
-    http: reqwest::Client,
-    bot_token: String,
-    bot_id: u64,
-    discord_ready: Arc<AtomicBool>,
-    sessions: Arc<RwLock<HashMap<String, OAuthSession>>>,
-    request_limits: Arc<tokio::sync::Mutex<HashMap<(String, String), VecDeque<Instant>>>>,
+pub struct WebState {
+    pub bot: BotState,
+    pub config: AppConfig,
 }
 
-#[derive(Clone)]
-struct OAuthSession {
+#[derive(Clone, Serialize, Deserialize)]
+struct SessionCookiePayload {
     user_id: String,
+    username: String,
+    display_name: String,
     access_token: String,
-    expires_at: i64,
+    csrf: String,
+    exp: i64,
 }
 
-#[derive(Clone, Debug)]
-struct Claims {
-    user_id: String,
-    nonce: String,
-    expires_at: i64,
+#[derive(Deserialize)]
+pub struct PatchPayload {
+    pub patch: serde_json::Map<String, Value>,
 }
 
-#[derive(Debug)]
-struct WebError {
-    status: StatusCode,
-    message: String,
+#[derive(Deserialize)]
+pub struct OAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
 }
 
-impl WebError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-    fn unauthorized() -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, "Sign in with Discord.")
-    }
-    fn unavailable(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
-    }
-    fn forbidden(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::FORBIDDEN, message)
-    }
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, message)
-    }
+#[derive(Deserialize)]
+pub struct MusicActionPayload {
+    pub action: String,
+    pub query: Option<String>,
+    pub volume: Option<i64>,
+    pub loop_mode: Option<LoopMode>,
+    pub track_id: Option<String>,
 }
 
-impl IntoResponse for WebError {
-    fn into_response(self) -> Response {
-        let mut response = (self.status, Json(json!({"error":self.message}))).into_response();
-        security_headers(response.headers_mut());
-        response
-    }
+#[derive(Deserialize)]
+pub struct WallPostInput {
+    pub text: String,
 }
 
-fn security_headers(headers: &mut HeaderMap) {
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        "x-content-type-options",
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://cdn.discordapp.com https://media.discordapp.net; connect-src 'self' https://discord.com; base-uri 'none'; form-action 'self' https://discord.com; frame-ancestors 'none'"));
-    }
+#[derive(Deserialize)]
+pub struct ProfileUpdateInput {
+    pub public_profile: Option<bool>,
+    pub mood: Option<String>,
+    pub status_text: Option<String>,
 }
 
-async fn no_cache(
-    State(state): State<Arc<WebState>>,
-    request: Request<Body>,
-    next: Next,
-) -> Response {
-    let path = request.uri().path();
-    if path.starts_with("/api/") || path.starts_with("/auth/") || path.starts_with("/topgg/") {
-        let address = request
-            .extensions()
-            .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|info| info.0.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_owned());
-        let group = if path.starts_with("/auth/") {
-            "auth"
-        } else {
-            "api"
-        };
-        let now = Instant::now();
-        let mut budgets = state.request_limits.lock().await;
-        if !budgets.contains_key(&(address.clone(), group.to_owned())) && budgets.len() >= 4096 {
-            if let Some(key) = budgets.keys().next().cloned() {
-                budgets.remove(&key);
+#[derive(Deserialize)]
+struct DiscordTokenResponse {
+    access_token: String,
+}
+
+#[derive(Deserialize)]
+struct DiscordUserMe {
+    id: String,
+    username: String,
+    global_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiscordPartialGuild {
+    id: String,
+    name: String,
+    permissions: String,
+    approximate_member_count: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct PublicProfileResponse<'a> {
+    id: &'a str,
+    display_name: &'a str,
+    avatar_url: &'a Option<String>,
+    guild: Value,
+    mood: &'a Option<String>,
+    status_text: &'a Option<String>,
+    level: u32,
+    messages: u64,
+    total_xp: u64,
+    friend_count: usize,
+    xp_into: u64,
+    xp_required: u64,
+    badges: &'a Vec<String>,
+    economy: Value,
+    relationship: &'a Option<MemberStub>,
+    friends: &'a Vec<MemberStub>,
+    wall: &'a Vec<WallPost>,
+}
+
+fn sign_payload(secret: &[u8], data: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+    mac.update(data.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn verify_signature(secret: &[u8], data: &str, sig_hex: &str) -> bool {
+    let Ok(sig_bytes) = hex::decode(sig_hex) else {
+        return false;
+    };
+    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+    mac.update(data.as_bytes());
+    mac.verify_slice(&sig_bytes).is_ok()
+}
+
+fn encode_session_cookie(secret: &[u8], payload: &SessionCookiePayload) -> Option<String> {
+    let json_bytes = serde_json::to_vec(payload).ok()?;
+    let hex_body = hex::encode(json_bytes);
+    let sig = sign_payload(secret, &hex_body);
+    Some(format!("{hex_body}.{sig}"))
+}
+
+fn decode_session_cookie(secret: &[u8], headers: &HeaderMap) -> Option<SessionCookiePayload> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("vivian_sid=") {
+            let (hex_body, sig) = val.split_once('.')?;
+            if !verify_signature(secret, hex_body, sig) {
+                return None;
             }
+            let bytes = hex::decode(hex_body).ok()?;
+            let session = serde_json::from_slice::<SessionCookiePayload>(&bytes).ok()?;
+            if session.exp < Utc::now().timestamp() {
+                return None;
+            }
+            return Some(session);
         }
-        let requests = budgets.entry((address, group.to_owned())).or_default();
-        while requests
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
-        {
-            requests.pop_front();
-        }
-        let limit = if group == "auth" { 30 } else { 120 };
-        if requests.len() >= limit {
-            drop(budgets);
-            return WebError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many requests. Please try again in a minute.",
-            )
-            .into_response();
-        }
-        requests.push_back(now);
     }
-    let mut response = next.run(request).await;
-    security_headers(response.headers_mut());
-    response
+    None
 }
 
-/// Every setting listed here is wired into the bot. Do not add toggles for features that
-/// do not exist: the dashboard renders this list.
-pub(crate) fn settings_defaults() -> Value {
-    json!({
-        "economy_enabled":true,"games_enabled":true,"daily_reward":25,
-        "ai_enabled":true,"ai_channel_id":null,
-        "birthdays_enabled":false,"birthday_channel_id":null,"birthday_role_id":null,"birthday_hour":9,
-        "timezone":"Europe/Riga","public_profiles_enabled":false,
-        "welcome_enabled":false,"welcome_channel_id":null,"welcome_message":"",
-        "autorole_enabled":false,"autorole_id":null,
-        "modlog_channel_id":null,
-        "moderate_link_filter":false,"fileguard_enabled":false,
-        "moderate_raid_auto":false,"moderate_raid_join_count":6,"moderate_raid_window_seconds":15,
-        "moderate_warning_ladder":[{"count":3,"action":"timeout","seconds":3600},{"count":5,"action":"timeout","seconds":86400},{"count":7,"action":"ban","seconds":0}]
-    })
-}
-
-fn secret() -> WebResult<Vec<u8>> {
-    let value = env::var("DASHBOARD_SESSION_SECRET").unwrap_or_default();
-    if value.len() < 32 {
-        return Err(WebError::unavailable(
-            "Set DASHBOARD_SESSION_SECRET to a stable secret of at least 32 bytes.",
-        ));
-    }
-    Ok(value.into_bytes())
-}
-
-fn base_url() -> WebResult<String> {
-    let raw = env::var("DASHBOARD_BASE_URL")
-        .or_else(|_| env::var("RENDER_EXTERNAL_URL"))
-        .map_err(|_| {
-            WebError::unavailable("Configure DASHBOARD_BASE_URL as the HTTPS dashboard origin.")
-        })?;
-    let parsed = url::Url::parse(raw.trim_end_matches('/'))
-        .map_err(|_| WebError::unavailable("Configure an HTTPS dashboard URL."))?;
-    if parsed.scheme() != "https"
-        || parsed.host_str().is_none()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(WebError::unavailable(
-            "DASHBOARD_BASE_URL must be an HTTPS origin.",
-        ));
-    }
-    Ok(parsed.origin().ascii_serialization())
-}
-
-fn site_url() -> WebResult<String> {
-    let value = env::var("PUBLIC_SITE_URL").unwrap_or_else(|_| "https://esil.life".into());
-    let parsed = url::Url::parse(value.trim_end_matches('/'))
-        .map_err(|_| WebError::unavailable("PUBLIC_SITE_URL must be an HTTPS origin."))?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(WebError::unavailable(
-            "PUBLIC_SITE_URL must be an HTTPS origin.",
-        ));
-    }
-    Ok(parsed.origin().ascii_serialization())
-}
-
-fn sign(purpose: &str, payload: &Value) -> WebResult<String> {
-    let encoded = URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(payload).map_err(|_| WebError::bad_request("Invalid token payload."))?,
-    );
-    let mut mac = HmacSha256::new_from_slice(&secret()?)
-        .map_err(|_| WebError::unavailable("Dashboard signing is unavailable."))?;
-    mac.update(format!("{purpose}.{encoded}").as_bytes());
-    Ok(format!(
-        "{encoded}.{}",
-        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-    ))
-}
-
-fn verify(purpose: &str, token: &str, lifetime: i64) -> Option<Value> {
-    if token.len() > 4096 {
-        return None;
-    }
-    let (body, signature) = token.split_once('.')?;
-    let expected = URL_SAFE_NO_PAD.decode(signature).ok()?;
-    let mut mac = HmacSha256::new_from_slice(&secret().ok()?).ok()?;
-    mac.update(format!("{purpose}.{body}").as_bytes());
-    mac.verify_slice(&expected).ok()?;
-    let payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
-    let now = chrono::Utc::now().timestamp();
-    let iat = payload.get("iat")?.as_i64()?;
-    let exp = payload.get("exp")?.as_i64()?;
-    if iat > now + 30 || exp <= now || exp <= iat || exp - iat > lifetime {
-        return None;
-    }
-    Some(payload)
-}
-
-fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+fn validate_csrf(headers: &HeaderMap, session: &SessionCookiePayload) -> bool {
     headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|part| {
-            let (key, value) = part.trim().split_once('=')?;
-            (key == name).then(|| value.to_owned())
-        })
+        .get("x-csrf-token")
+        .and_then(|h| h.to_str().ok())
+        .map(|token| token == session.csrf)
+        .unwrap_or(false)
 }
 
-fn set_cookie(
-    headers: &mut HeaderMap,
-    name: &str,
-    value: &str,
-    max_age: i64,
-    path: &str,
-) -> WebResult<()> {
-    let value =
-        format!("{name}={value}; Max-Age={max_age}; Path={path}; HttpOnly; Secure; SameSite=Lax");
-    headers.append(
+async fn api_health() -> impl IntoResponse {
+    Json(json!({ "ok": true, "runtime": "rust" }))
+}
+
+async fn api_session(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    };
+    Json(json!({
+        "authenticated": true,
+        "csrf": session.csrf,
+        "user": {
+            "id": session.user_id,
+            "username": session.username,
+            "display_name": session.display_name,
+        }
+    }))
+    .into_response()
+}
+
+async fn auth_login_get(State(state): State<WebState>) -> impl IntoResponse {
+    if state.config.client_id.is_empty() {
+        return Redirect::to("/?auth=missing_oauth_config").into_response();
+    }
+    let oauth_state = uuid::Uuid::new_v4().to_string();
+    let sig = sign_payload(&state.config.session_secret, &oauth_state);
+    let combined_state = format!("{oauth_state}.{sig}");
+    let auth_url = url::Url::parse_with_params(
+        "https://discord.com/oauth2/authorize",
+        &[
+            ("client_id", state.config.client_id.as_str()),
+            ("redirect_uri", state.config.redirect_uri.as_str()),
+            ("response_type", "code"),
+            ("scope", "identify guilds"),
+            ("state", combined_state.as_str()),
+        ],
+    )
+    .map(|u| u.to_string())
+    .unwrap_or_else(|_| "/".to_string());
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&value)
-            .map_err(|_| WebError::bad_request("Invalid session cookie."))?,
+        format!("vivian_oauth={combined_state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600")
+            .parse()
+            .unwrap(),
     );
-    Ok(())
+    (headers, Redirect::to(&auth_url)).into_response()
 }
 
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 20
-        && value.as_bytes()[0] != b'0'
-        && value.bytes().all(|b| b.is_ascii_digit())
-}
-fn valid_nonce(value: &str) -> bool {
-    (24..=80).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+async fn auth_callback(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<OAuthCallbackQuery>,
+) -> impl IntoResponse {
+    let Some(code) = query.code else {
+        return Redirect::to("/?error=oauth_cancelled").into_response();
+    };
+    let Some(state_param) = query.state else {
+        return Redirect::to("/?error=invalid_state").into_response();
+    };
+
+    let cookie_match = headers
+        .get(header::COOKIE)
+        .and_then(|c| c.to_str().ok())
+        .map(|s| s.contains(&format!("vivian_oauth={state_param}")))
+        .unwrap_or(false);
+    if !cookie_match {
+        return Redirect::to("/?error=oauth_csrf_mismatch").into_response();
+    }
+
+    let token_res = state
+        .bot
+        .http_client
+        .post("https://discord.com/api/v10/oauth2/token")
+        .form(&[
+            ("client_id", state.config.client_id.as_str()),
+            ("client_secret", state.config.client_secret.as_str()),
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", state.config.redirect_uri.as_str()),
+        ])
+        .send()
+        .await;
+
+    let Ok(resp) = token_res else {
+        return Redirect::to("/?error=oauth_exchange_failed").into_response();
+    };
+    let Ok(tokens) = resp.json::<DiscordTokenResponse>().await else {
+        return Redirect::to("/?error=oauth_token_decode").into_response();
+    };
+
+    let user_res = state
+        .bot
+        .http_client
+        .get("https://discord.com/api/v10/users/@me")
+        .bearer_auth(&tokens.access_token)
+        .send()
+        .await;
+    let Ok(user_resp) = user_res else {
+        return Redirect::to("/?error=discord_user_fetch").into_response();
+    };
+    let Ok(me) = user_resp.json::<DiscordUserMe>().await else {
+        return Redirect::to("/?error=discord_user_decode").into_response();
+    };
+
+    let session = SessionCookiePayload {
+        user_id: me.id,
+        display_name: me.global_name.unwrap_or_else(|| me.username.clone()),
+        username: me.username,
+        access_token: tokens.access_token,
+        csrf: hex::encode(uuid::Uuid::new_v4().as_bytes()),
+        exp: Utc::now().timestamp() + 86_400 * 7,
+    };
+
+    let Some(cookie_val) = encode_session_cookie(&state.config.session_secret, &session) else {
+        return Redirect::to("/?error=session_encode").into_response();
+    };
+
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(
+        header::SET_COOKIE,
+        format!("vivian_sid={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800")
+            .parse()
+            .unwrap(),
+    );
+    (out_headers, Redirect::to("/")).into_response()
 }
 
-fn parse_claims(headers: &HeaderMap) -> WebResult<Claims> {
-    let token = cookie(headers, "__Host-vivian_session").ok_or_else(WebError::unauthorized)?;
-    let value = verify("session", &token, 3600).ok_or_else(WebError::unauthorized)?;
-    let uid = value
-        .get("uid")
-        .and_then(Value::as_str)
-        .filter(|v| valid_id(v))
-        .ok_or_else(WebError::unauthorized)?;
-    let nonce = value
-        .get("nonce")
-        .and_then(Value::as_str)
-        .filter(|v| valid_nonce(v))
-        .ok_or_else(WebError::unauthorized)?;
-    Ok(Claims {
-        user_id: uid.into(),
-        nonce: nonce.into(),
-        expires_at: value["exp"].as_i64().ok_or_else(WebError::unauthorized)?,
+async fn auth_logout(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) {
+        if !validate_csrf(&headers, &session) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Invalid CSRF token." })),
+            )
+                .into_response();
+        }
+    }
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(
+        header::SET_COOKIE,
+        "vivian_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            .parse()
+            .unwrap(),
+    );
+    (out_headers, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn user_can_manage_guild(state: &WebState, session: &SessionCookiePayload, guild_id: &str) -> bool {
+    let resp = state
+        .bot
+        .http_client
+        .get("https://discord.com/api/v10/users/@me/guilds")
+        .bearer_auth(&session.access_token)
+        .send()
+        .await;
+    let Ok(r) = resp else {
+        return false;
+    };
+    let Ok(list) = r.json::<Vec<DiscordPartialGuild>>().await else {
+        return false;
+    };
+    list.into_iter().any(|g| {
+        if g.id != guild_id {
+            return false;
+        }
+        let bits = g.permissions.parse::<u64>().unwrap_or(0);
+        (bits & 0x20) != 0 || (bits & 0x8) != 0
     })
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 15) as usize] as char);
-    }
-    out
-}
-
-fn csrf(claims: &Claims) -> WebResult<String> {
-    let mut mac = HmacSha256::new_from_slice(&secret()?)
-        .map_err(|_| WebError::unavailable("Dashboard signing is unavailable."))?;
-    mac.update(
-        format!(
-            "csrf:{}:{}:{}",
-            claims.user_id, claims.nonce, claims.expires_at
+async fn api_list_guilds(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
         )
-        .as_bytes(),
-    );
-    Ok(hex_lower(&mac.finalize().into_bytes()))
-}
+            .into_response();
+    };
 
-fn check_origin(headers: &HeaderMap, required: bool) -> WebResult<()> {
-    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let expected = base_url()?;
-    if (required && origin != Some(expected.as_str())) || origin.is_some_and(|o| o != expected) {
-        return Err(WebError::forbidden(
-            "The request must come from the dashboard origin.",
-        ));
-    }
-    if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("cross-site") {
-        return Err(WebError::forbidden(
-            "Cross-site dashboard requests are not allowed.",
-        ));
-    }
-    Ok(())
-}
-
-async fn bearer_session(state: &WebState, claims: &Claims) -> WebResult<String> {
-    let sessions = state.sessions.read().await;
-    let session = sessions
-        .get(&claims.nonce)
-        .filter(|s| s.user_id == claims.user_id && s.expires_at > chrono::Utc::now().timestamp())
-        .ok_or_else(WebError::unauthorized)?;
-    Ok(session.access_token.clone())
-}
-
-fn client_id(state: &WebState) -> String {
-    env::var("DISCORD_CLIENT_ID").unwrap_or_else(|_| state.bot_id.to_string())
-}
-fn redirect(location: &str) -> Response {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::FOUND;
-    if let Ok(value) = HeaderValue::from_str(location) {
-        response.headers_mut().insert(header::LOCATION, value);
-    }
-    response
-}
-
-fn pkce(nonce: &str) -> WebResult<String> {
-    let mut mac = HmacSha256::new_from_slice(&secret()?)
-        .map_err(|_| WebError::unavailable("Dashboard signing is unavailable."))?;
-    mac.update(format!("pkce:{nonce}").as_bytes());
-    Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
-}
-
-async fn oauth_login(State(state): State<Arc<WebState>>) -> WebResult<Response> {
-    if env::var("DISCORD_CLIENT_SECRET")
-        .unwrap_or_default()
-        .is_empty()
-    {
-        return Err(WebError::unavailable(
-            "Configure DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET for OAuth.",
-        ));
-    }
-    let base = base_url()?;
-    let nonce = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
-    let now = chrono::Utc::now().timestamp();
-    let state_token = sign("oauth", &json!({"nonce":nonce,"iat":now,"exp":now+600}))?;
-    let verifier = pkce(&nonce)?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut url = url::Url::parse("https://discord.com/oauth2/authorize").unwrap();
-    url.query_pairs_mut()
-        .append_pair("client_id", &client_id(&state))
-        .append_pair("response_type", "code")
-        .append_pair("redirect_uri", &format!("{base}/auth/callback"))
-        .append_pair("scope", "identify guilds")
-        .append_pair("state", &state_token)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256");
-    let mut response = redirect(url.as_str());
-    set_cookie(
-        response.headers_mut(),
-        "__Secure-vivian_oauth",
-        &nonce,
-        600,
-        "/auth",
-    )?;
-    Ok(response)
-}
-
-#[derive(serde::Deserialize)]
-struct OAuthCallback {
-    code: Option<String>,
-    state: Option<String>,
-    error: Option<String>,
-    iss: Option<String>,
-}
-
-async fn oauth_callback(
-    State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
-    Query(query): Query<OAuthCallback>,
-) -> WebResult<Response> {
-    let state_value = query
-        .state
-        .as_deref()
-        .and_then(|t| verify("oauth", t, 600))
-        .ok_or_else(|| {
-            WebError::forbidden("Discord sign-in state expired. Please sign in again.")
-        })?;
-    let expected = state_value
-        .get("nonce")
-        .and_then(Value::as_str)
-        .ok_or_else(WebError::unauthorized)?;
-    let nonce = cookie(&headers, "__Secure-vivian_oauth")
-        .filter(|n| valid_nonce(n))
-        .ok_or_else(|| {
-            WebError::forbidden("Discord sign-in state expired. Please sign in again.")
-        })?;
-    if expected != nonce {
-        return Err(WebError::forbidden(
-            "Discord sign-in state expired. Please sign in again.",
-        ));
-    }
-    if query.iss.as_deref().unwrap_or("https://discord.com") != "https://discord.com" {
-        return Err(WebError::forbidden("The OAuth issuer is invalid."));
-    }
-    if query.error.is_some() {
-        return Err(WebError::new(
-            StatusCode::UNAUTHORIZED,
-            "Discord sign-in was cancelled.",
-        ));
-    }
-    let code = query
-        .code
-        .filter(|v| !v.is_empty() && v.len() <= 2000)
-        .ok_or_else(|| WebError::new(StatusCode::UNAUTHORIZED, "Discord sign-in was cancelled."))?;
-    let client_secret = env::var("DISCORD_CLIENT_SECRET")
-        .map_err(|_| WebError::unavailable("Configure DISCORD_CLIENT_SECRET."))?;
-    let form = [
-        ("client_id", client_id(&state)),
-        ("client_secret", client_secret),
-        ("grant_type", "authorization_code".into()),
-        ("code", code),
-        ("code_verifier", pkce(&nonce)?),
-        ("redirect_uri", format!("{}/auth/callback", base_url()?)),
-    ];
-    let response = state
-        .http
-        .post("https://discord.com/api/oauth2/token")
-        .form(&form)
-        .timeout(Duration::from_secs(8))
+    let user_guilds = state
+        .bot
+        .http_client
+        .get("https://discord.com/api/v10/users/@me/guilds")
+        .bearer_auth(&session.access_token)
         .send()
-        .await
-        .map_err(|_| WebError::unavailable("Discord OAuth did not respond."))?;
-    if !response.status().is_success() {
-        return Err(WebError::new(
-            StatusCode::UNAUTHORIZED,
-            "Discord sign-in could not be completed. Please sign in again.",
-        ));
-    }
-    let token_data: Value = response.json().await.map_err(|_| {
-        WebError::new(
-            StatusCode::UNAUTHORIZED,
-            "Discord token response was invalid.",
+        .await;
+    let Ok(resp) = user_guilds else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "Failed to fetch Discord servers." })),
         )
-    })?;
-    let access_token = token_data
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(WebError::unauthorized)?
-        .to_owned();
-    let user: Value = state
-        .http
-        .get("https://discord.com/api/v10/users/@me")
-        .bearer_auth(&access_token)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|_| WebError::unavailable("Discord identity could not be verified."))?
-        .json()
-        .await
-        .map_err(|_| WebError::unauthorized())?;
-    let user_id = user
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|v| valid_id(v) && user.get("bot").and_then(Value::as_bool) != Some(true))
-        .ok_or_else(WebError::unauthorized)?;
-    let session_nonce = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
-    let now = chrono::Utc::now().timestamp();
-    let session = sign(
-        "session",
-        &json!({"uid":user_id,"nonce":session_nonce,"iat":now,"exp":now+3600}),
-    )?;
-    state.sessions.write().await.insert(
-        session_nonce,
-        OAuthSession {
-            user_id: user_id.into(),
-            access_token,
-            expires_at: now + 3600,
-        },
-    );
-    let mut response = redirect("/dashboard");
-    set_cookie(
-        response.headers_mut(),
-        "__Host-vivian_session",
-        &session,
-        3600,
-        "/",
-    )?;
-    set_cookie(
-        response.headers_mut(),
-        "__Secure-vivian_oauth",
-        "",
-        0,
-        "/auth",
-    )?;
-    Ok(response)
-}
+            .into_response();
+    };
+    let Ok(parsed_user_guilds) = resp.json::<Vec<DiscordPartialGuild>>().await else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "Unable to decode Discord servers." })),
+        )
+            .into_response();
+    };
 
-async fn discord_bot_get(state: &WebState, path: &str) -> WebResult<Value> {
-    let response = state
-        .http
-        .get(format!("https://discord.com/api/v10{path}"))
-        .header(header::AUTHORIZATION, format!("Bot {}", state.bot_token))
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|_| WebError::unavailable("Discord could not be reached."))?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Err(WebError::new(
-            StatusCode::NOT_FOUND,
-            "The bot is not a member of this server.",
-        ));
-    }
-    if !response.status().is_success() {
-        return Err(WebError::unavailable(
-            "Discord permissions could not be verified.",
-        ));
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| WebError::unavailable("Discord returned an invalid response."))
-}
-
-async fn oauth_get(state: &WebState, token: &str, path: &str) -> WebResult<Value> {
-    let response = state
-        .http
-        .get(format!("https://discord.com/api/v10{path}"))
-        .bearer_auth(token)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|_| WebError::unavailable("Discord could not be reached."))?;
-    if !response.status().is_success() {
-        return Err(WebError::unavailable(
-            "Discord permissions could not be verified.",
-        ));
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| WebError::unavailable("Discord returned an invalid response."))
-}
-
-async fn user_guilds(state: &WebState, token: &str) -> WebResult<Vec<Value>> {
-    oauth_get(state, token, "/users/@me/guilds")
-        .await?
-        .as_array()
-        .cloned()
-        .ok_or_else(|| WebError::unavailable("Discord guild list was invalid."))
-}
-fn can_manage_guild(guild: &Value) -> bool {
-    guild.get("owner").and_then(Value::as_bool) == Some(true)
-        || guild
-            .get("permissions")
-            .and_then(Value::as_str)
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|p| p & 0x20 != 0)
-}
-
-async fn accessible_guild(state: &WebState, token: &str, guild_id: &str) -> WebResult<Value> {
-    if !valid_id(guild_id) {
-        return Err(WebError::bad_request("Invalid server ID."));
-    }
-    let guilds = user_guilds(state, token).await?;
-    if !guilds
-        .iter()
-        .any(|g| g["id"].as_str() == Some(guild_id) && can_manage_guild(g))
-    {
-        return Err(WebError::forbidden("Manage Server permission is required."));
-    }
-    discord_bot_get(state, &format!("/guilds/{guild_id}?with_counts=true")).await
-}
-
-fn guild_icon(guild: &Value) -> Option<String> {
-    Some(format!(
-        "https://cdn.discordapp.com/icons/{}/{}.png?size=128",
-        guild.get("id")?.as_str()?,
-        guild.get("icon")?.as_str()?
-    ))
-}
-fn guild_info(guild: &Value) -> Value {
-    json!({"id":guild.get("id"),"name":guild.get("name"),"icon":guild_icon(guild),"member_count":guild.get("approximate_member_count").and_then(Value::as_u64).unwrap_or(0)})
-}
-
-async fn guild_list(
-    State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
-) -> WebResult<Json<Value>> {
-    check_origin(&headers, false)?;
-    let claims = parse_claims(&headers)?;
-    let token = bearer_session(&state, &claims).await?;
-    let mut rows = Vec::new();
-    for user_guild in user_guilds(&state, &token)
-        .await?
-        .into_iter()
-        .filter(can_manage_guild)
-    {
-        let Some(id) = user_guild.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        match discord_bot_get(&state, &format!("/guilds/{id}?with_counts=true")).await {
-            Ok(guild) => rows.push(guild_info(&guild)),
-            Err(error) if error.status == StatusCode::NOT_FOUND => {}
-            Err(error) => return Err(error),
-        }
-    }
-    rows.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .unwrap_or("")
-            .to_lowercase()
-            .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
-    });
-    Ok(Json(json!({"guilds":rows})))
-}
-
-async fn guild_details(
-    State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
-    Path(guild_id): Path<String>,
-) -> WebResult<Json<Value>> {
-    check_origin(&headers, false)?;
-    let claims = parse_claims(&headers)?;
-    let token = bearer_session(&state, &claims).await?;
-    let guild = accessible_guild(&state, &token, &guild_id).await?;
-    let channels = discord_bot_get(&state, &format!("/guilds/{guild_id}/channels")).await?;
-    let roles = discord_bot_get(&state, &format!("/guilds/{guild_id}/roles")).await?;
-    let id = guild_id
-        .parse::<u64>()
-        .map_err(|_| WebError::bad_request("Invalid server ID."))?;
-    let settings = state
-        .store
-        .guild_settings(id, &settings_defaults())
-        .await
-        .map_err(|_| WebError::unavailable("Settings storage is unavailable."))?;
-    let tracked: i64 = sqlx::query_scalar("SELECT count(*) FROM member_progress WHERE guild_id=?")
-        .bind(&guild_id)
-        .fetch_one(&state.store.pool)
-        .await
-        .unwrap_or(0);
-    let messages: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(message_count),0) FROM member_progress WHERE guild_id=?",
-    )
-    .bind(&guild_id)
-    .fetch_one(&state.store.pool)
-    .await
-    .unwrap_or(0);
-    let channels = channels
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|c| {
-            let kind = match c.get("type").and_then(Value::as_u64) {
-                Some(0) => "text",
-                Some(2) => "voice",
-                Some(4) => "category",
-                _ => return None,
-            };
-            Some(json!({"id":c["id"],"name":c["name"],"kind":kind}))
-        })
-        .collect::<Vec<_>>();
-    let roles = roles
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| {
-            r.get("managed").and_then(Value::as_bool) != Some(true)
-                && r.get("id").and_then(Value::as_str) != Some(guild_id.as_str())
-        })
-        .map(|r| json!({"id":r["id"],"name":r["name"],"managed":r["managed"]}))
-        .collect::<Vec<_>>();
-    Ok(Json(
-        json!({"guild":guild_info(&guild),"settings":settings_json(settings),"channels":channels,"roles":roles,
-        "stats":{"messages":messages,"tracked_members":tracked,"commands":crate::commands::all().len()}}),
-    ))
-}
-
-fn settings_json(mut settings: Value) -> Value {
-    if let Some(object) = settings.as_object_mut() {
-        for (key, value) in object.iter_mut() {
-            if key.ends_with("_id") && !value.is_null() {
-                *value = Value::String(value.to_string().trim_matches('"').to_owned());
-            } else if key.ends_with("_ids") {
-                if let Some(items) = value.as_array_mut() {
-                    for item in items {
-                        *item = Value::String(item.to_string().trim_matches('"').to_owned());
-                    }
-                }
-            }
-        }
-    }
-    settings
-}
-
-async fn validate_settings(
-    state: &WebState,
-    guild_id: &str,
-    patch: &Value,
-) -> WebResult<Map<String, Value>> {
-    let object = patch
-        .as_object()
-        .ok_or_else(|| WebError::bad_request("Only recognized server settings can be changed."))?;
-    let defaults = settings_defaults();
-    let known = defaults.as_object().unwrap();
-    if object.is_empty() || object.len() > known.len() {
-        return Err(WebError::bad_request(
-            "Only recognized server settings can be changed.",
-        ));
-    }
-    let channels = discord_bot_get(state, &format!("/guilds/{guild_id}/channels"))
-        .await?
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let roles = discord_bot_get(state, &format!("/guilds/{guild_id}/roles"))
-        .await?
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let mut output = Map::new();
-    for (key, raw) in object {
-        let default = known.get(key).ok_or_else(|| {
-            WebError::bad_request(format!(
-                "Unknown setting: {}",
-                key.chars().take(80).collect::<String>()
-            ))
-        })?;
-        let mut value = raw.clone();
-        if default.is_boolean() {
-            if !value.is_boolean() {
-                return Err(WebError::bad_request(format!(
-                    "{key} must be true or false."
-                )));
-            }
-        } else if key.ends_with("_channel_id") {
-            if !value.is_null() && value.as_str().is_none_or(|s| !valid_id(s)) {
-                return Err(WebError::bad_request("A channel identifier is required."));
-            }
-            if let Some(id) = value.as_str() {
-                let is_voice = key == "voice_channel_id";
-                if !channels.iter().any(|c| {
-                    c["id"].as_str() == Some(id)
-                        && c["type"].as_u64() == Some(if is_voice { 2 } else { 0 })
-                }) {
-                    return Err(WebError::bad_request(if is_voice {
-                        "Choose a voice channel on this server."
-                    } else {
-                        "Choose a text channel on this server."
-                    }));
-                }
-                value = Value::Number(id.parse::<u64>().unwrap().into());
-            }
-        } else if key.ends_with("_role_id") || key == "autorole_id" {
-            if !value.is_null() && value.as_str().is_none_or(|s| !valid_id(s)) {
-                return Err(WebError::bad_request("A role identifier is required."));
-            }
-            if let Some(id) = value.as_str() {
-                let role = roles
-                    .iter()
-                    .find(|r| r["id"].as_str() == Some(id) && r["managed"].as_bool() != Some(true))
-                    .ok_or_else(|| {
-                        WebError::bad_request("Choose an unmanaged role on this server.")
-                    })?;
-                let perms = role["permissions"]
-                    .as_str()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(u64::MAX);
-                let dangerous = (1 << 3)
-                    | (1 << 5)
-                    | (1 << 28)
-                    | (1 << 30)
-                    | (1 << 31)
-                    | (1 << 32)
-                    | (1 << 40)
-                    | (1 << 13)
-                    | (1 << 4);
-                if perms & dangerous != 0 {
-                    return Err(WebError::bad_request(
-                        "This feature cannot grant a moderation role.",
-                    ));
-                }
-                value = Value::Number(id.parse::<u64>().unwrap().into());
-            }
-        } else if key == "archive_channel_ids" {
-            let items = value
-                .as_array()
-                .ok_or_else(|| WebError::bad_request("Choose up to 20 archive channels."))?;
-            if items.len() > 20 {
-                return Err(WebError::bad_request("Choose up to 20 archive channels."));
-            }
-            let mut ids = Vec::new();
-            for item in items {
-                let id = item
-                    .as_str()
-                    .filter(|s| valid_id(s))
-                    .ok_or_else(|| WebError::bad_request("Invalid archive channel ID."))?;
-                if !channels
-                    .iter()
-                    .any(|c| c["id"].as_str() == Some(id) && c["type"].as_u64() == Some(0))
-                {
-                    return Err(WebError::bad_request(
-                        "Archive channels must be text channels on this server.",
-                    ));
-                }
-                let n = id
-                    .parse::<u64>()
-                    .map_err(|_| WebError::bad_request("Invalid channel ID."))?;
-                if !ids.contains(&n) {
-                    ids.push(n);
-                }
-            }
-            value = Value::Array(ids.into_iter().map(Value::from).collect());
-        } else if key == "timezone" {
-            let timezone = value.as_str().filter(|s| s.len() <= 80).ok_or_else(|| {
-                WebError::bad_request("Use an IANA timezone such as Europe/Riga.")
-            })?;
-            if timezone.parse::<chrono_tz::Tz>().is_err() {
-                return Err(WebError::bad_request(
-                    "Use an IANA timezone such as Europe/Riga.",
-                ));
-            }
-        } else if key == "moderate_warning_ladder" {
-            let steps = value
-                .as_array_mut()
-                .filter(|a| !a.is_empty() && a.len() <= 10)
-                .ok_or_else(|| WebError::bad_request("Set 1 to 10 warning steps."))?;
-            let mut seen = std::collections::HashSet::new();
-            for step in steps.iter() {
-                let count = step["count"].as_i64();
-                let action = step["action"].as_str();
-                let seconds = step["seconds"].as_i64();
-                if step.as_object().is_none_or(|o| o.len() != 3)
-                    || count.is_none_or(|n| !(1..=100).contains(&n))
-                    || !seen.insert(count.unwrap())
-                    || !matches!(action, Some("timeout" | "ban"))
-                    || seconds.is_none_or(|s| !(0..=31_536_000).contains(&s))
-                    || (action == Some("timeout") && seconds == Some(0))
-                {
-                    return Err(WebError::bad_request("Invalid warning ladder step."));
-                }
-            }
-            steps.sort_by_key(|s| s["count"].as_i64().unwrap_or(i64::MAX));
-        } else if default.is_number() {
-            let n = value
-                .as_i64()
-                .ok_or_else(|| WebError::bad_request(format!("{key} must be an integer.")))?;
-            let (min, max) = match key.as_str() {
-                "birthday_hour" | "weekly_hour" | "monthly_hour" => (0, 23),
-                "weekly_day" => (0, 6),
-                "monthly_day" => (1, 28),
-                                "moderate_raid_join_count" => (3, 100),
-                "moderate_raid_window_seconds" => (5, 300),
-                "jail_bail" => (0, 1_000_000),
-                "daily_currency_cap" | "daily_reward" => (1, 1000),
-                _ => (0, 1000),
-            };
-            if !(min..=max).contains(&n) {
-                return Err(WebError::bad_request(format!(
-                    "{key} must be between {min} and {max}."
-                )));
-            }
-        } else if default.is_string() {
-            let text = value
-                .as_str()
-                .filter(|v| v.chars().count() <= if key == "welcome_message" { 300 } else { 32 })
-                .ok_or_else(|| WebError::bad_request(format!("Invalid {key}.")))?;
-            if text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-            {
-                return Err(WebError::bad_request(format!("Invalid {key}.")));
-            }
+    let bot_guild_ids: std::collections::HashSet<String> = {
+        let http_guard = state.bot.serenity_http.read().await;
+        if let Some(http) = http_guard.as_ref() {
+            http.get_guilds(Some(GuildPagination::After(GuildId::new(1))), Some(200))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| g.id.to_string())
+                .collect()
         } else {
-            return Err(WebError::bad_request(format!(
-                "This setting is not editable: {key}"
-            )));
+            let db_guard = state.bot.db.read().await;
+            db_guard.guilds.keys().cloned().collect()
         }
-        output.insert(key.clone(), value);
-    }
-    Ok(output)
-}
-
-async fn update_settings(
-    State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
-    Path(guild_id): Path<String>,
-    Json(body): Json<Value>,
-) -> WebResult<Json<Value>> {
-    check_origin(&headers, true)?;
-    let claims = parse_claims(&headers)?;
-    let csrf_value = headers
-        .get("x-csrf-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if csrf_value != csrf(&claims)? {
-        return Err(WebError::forbidden(
-            "The form session expired. Reload the dashboard.",
-        ));
-    }
-    let token = bearer_session(&state, &claims).await?;
-    accessible_guild(&state, &token, &guild_id).await?;
-    let raw = body
-        .get("patch")
-        .ok_or_else(|| WebError::bad_request("Only recognized server settings can be changed."))?;
-    let patch = validate_settings(&state, &guild_id, raw).await?;
-    let guild_num = guild_id
-        .parse::<u64>()
-        .map_err(|_| WebError::bad_request("Invalid server ID."))?;
-    let settings = state
-        .store
-        .update_guild_settings(guild_num, &patch, &settings_defaults())
-        .await
-        .map_err(|_| WebError::unavailable("Settings storage is unavailable."))?;
-    Ok(Json(json!({"settings":settings_json(settings)})))
-}
-
-async fn api_session(
-    State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
-) -> WebResult<Json<Value>> {
-    check_origin(&headers, false)?;
-    let claims = parse_claims(&headers)?;
-    bearer_session(&state, &claims).await?;
-    Ok(Json(
-        json!({"user":{"id":claims.user_id},"csrf":csrf(&claims)?,"expires_at":claims.expires_at}),
-    ))
-}
-
-async fn logout(State(state): State<Arc<WebState>>, headers: HeaderMap) -> WebResult<Response> {
-    check_origin(&headers, true)?;
-    let claims = parse_claims(&headers)?;
-    if headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) != Some(csrf(&claims)?.as_str()) {
-        return Err(WebError::forbidden(
-            "The form session expired. Reload the dashboard.",
-        ));
-    }
-    state.sessions.write().await.remove(&claims.nonce);
-    let mut response = Json(json!({"signed_out":true})).into_response();
-    set_cookie(response.headers_mut(), "__Host-vivian_session", "", 0, "/")?;
-    Ok(response)
-}
-
-async fn public_profile(
-    State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
-    Path((guild_id, user_id)): Path<(String, String)>,
-) -> WebResult<Response> {
-    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let site = site_url()?;
-    let dashboard = base_url()?;
-    if origin.is_some_and(|v| v != site && v != dashboard) {
-        return Err(WebError::forbidden("This origin is not allowed."));
-    }
-    if !valid_id(&guild_id) || !valid_id(&user_id) {
-        return Err(WebError::new(
-            StatusCode::NOT_FOUND,
-            "Public profile not found.",
-        ));
-    }
-    let guild_num = guild_id
-        .parse::<u64>()
-        .map_err(|_| WebError::new(StatusCode::NOT_FOUND, "Public profile not found."))?;
-    let user_num = user_id
-        .parse::<u64>()
-        .map_err(|_| WebError::new(StatusCode::NOT_FOUND, "Public profile not found."))?;
-    let settings = state
-        .store
-        .guild_settings(guild_num, &settings_defaults())
-        .await
-        .map_err(|_| WebError::unavailable("The service is temporarily unavailable."))?;
-    let consent = state
-        .store
-        .public_profile_consent(guild_num, user_num)
-        .await
-        .map_err(|_| WebError::unavailable("The service is temporarily unavailable."))?;
-    if settings["public_profiles_enabled"] != true || !consent.0 {
-        return Err(WebError::new(
-            StatusCode::NOT_FOUND,
-            "Public profile not found.",
-        ));
-    }
-    let guild = discord_bot_get(&state, &format!("/guilds/{guild_id}?with_counts=true")).await?;
-    let member = discord_bot_get(&state, &format!("/guilds/{guild_id}/members/{user_id}"))
-        .await
-        .map_err(|_| WebError::new(StatusCode::NOT_FOUND, "Public profile not found."))?;
-    if member["user"]["bot"] == true {
-        return Err(WebError::new(
-            StatusCode::NOT_FOUND,
-            "Public profile not found.",
-        ));
-    }
-    let display = member
-        .get("nick")
-        .and_then(Value::as_str)
-        .or(member["user"]["global_name"].as_str())
-        .or(member["user"]["username"].as_str())
-        .unwrap_or("Member");
-    let avatar = member["user"]["avatar"]
-        .as_str()
-        .map(|hash| format!("https://cdn.discordapp.com/avatars/{user_id}/{hash}.png?size=256"))
-        .unwrap_or_else(|| "https://cdn.discordapp.com/embed/avatars/0.png".into());
-    let (xp, voice, coins) = state
-        .store
-        .progress(guild_num, user_num)
-        .await
-        .map_err(|_| WebError::unavailable("The service is temporarily unavailable."))?;
-    let (status_text, mood) = state
-        .store
-        .profile_status(guild_num, user_num)
-        .await
-        .map_err(|_| WebError::unavailable("The service is temporarily unavailable."))?;
-    let messages: i64 = sqlx::query_scalar(
-        "SELECT message_count FROM member_progress WHERE guild_id=? AND user_id=?",
-    )
-    .bind(&guild_id)
-    .bind(&user_id)
-    .fetch_optional(&state.store.pool)
-    .await
-    .map_err(|_| WebError::unavailable("The service is temporarily unavailable."))?
-    .unwrap_or(0);
-    let social_enabled = settings["social_enabled"] == true;
-    let friend_ids = if social_enabled && consent.1 {
-        state
-            .store
-            .friends(guild_num, user_num)
-            .await
-            .map_err(|_| WebError::unavailable("The service is temporarily unavailable."))?
-    } else {
-        Vec::new()
     };
-    let mut friends = Vec::new();
-    for friend_id in friend_ids.into_iter().take(12) {
-        let Ok(friend_num) = friend_id.parse::<u64>() else {
-            continue;
-        };
-        let visible = state
-            .store
-            .public_profile_consent(guild_num, friend_num)
-            .await
-            .unwrap_or((false, false, false));
-        if !visible.0 || !visible.1 {
-            continue;
-        }
-        if let Ok(friend) =
-            discord_bot_get(&state, &format!("/guilds/{guild_id}/members/{friend_id}")).await
-        {
-            if friend["user"]["bot"] != true {
-                let friend_name = friend
-                    .get("nick")
-                    .and_then(Value::as_str)
-                    .or(friend["user"]["global_name"].as_str())
-                    .or(friend["user"]["username"].as_str())
-                    .unwrap_or("Member");
-                friends.push(json!({"id":friend_id,"display_name":friend_name}));
-            }
-        }
+
+    let manageable: Vec<Value> = parsed_user_guilds
+        .into_iter()
+        .filter(|g| {
+            let bits = g.permissions.parse::<u64>().unwrap_or(0);
+            let is_manager = (bits & 0x20) != 0 || (bits & 0x8) != 0;
+            is_manager && bot_guild_ids.contains(&g.id)
+        })
+        .map(|g| {
+            json!({
+                "id": g.id,
+                "name": g.name,
+                "member_count": g.approximate_member_count.unwrap_or(0),
+            })
+        })
+        .collect();
+
+    Json(json!({ "guilds": manageable })).into_response()
+}
+
+async fn api_get_guild(
+    State(state): State<WebState>,
+    Path(guild_id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    };
+    if !user_can_manage_guild(&state, &session, &guild_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Manage Server permission required." })),
+        )
+            .into_response();
     }
-    let mut relationship = Value::Null;
-    if social_enabled {
-        if let Some(partner) = state
-            .store
-            .relationship(guild_num, user_num)
-            .await
-            .map_err(|_| WebError::unavailable("The service is temporarily unavailable."))?
-        {
-            let partner_id = partner.to_string();
-            let partner_public = state
-                .store
-                .public_profile_consent(guild_num, partner)
-                .await
-                .unwrap_or((false, false, false));
-            if partner_public.0 {
-                if let Ok(partner_member) =
-                    discord_bot_get(&state, &format!("/guilds/{guild_id}/members/{partner_id}"))
-                        .await
-                {
-                    let partner_name = partner_member
-                        .get("nick")
-                        .and_then(Value::as_str)
-                        .or(partner_member["user"]["global_name"].as_str())
-                        .or(partner_member["user"]["username"].as_str())
-                        .unwrap_or("Member");
-                    relationship = json!({"id":partner_id,"display_name":partner_name});
-                }
-            }
-        }
-    }
-    let mut wall = Vec::new();
-    if social_enabled
-        && consent.2
-        && state
-            .store
-            .wall_privacy(guild_num, user_num)
-            .await
-            .unwrap_or_default()
-            == "all"
-    {
-        if let Ok(posts) = state
-            .store
-            .wall_posts(guild_num, user_num, user_num, 0)
-            .await
-        {
-            for (post_id, author_id, text, created_at) in posts.into_iter().take(3) {
-                let Ok(author_num) = author_id.parse::<u64>() else {
-                    continue;
-                };
-                let author_consent = state
-                    .store
-                    .public_profile_consent(guild_num, author_num)
-                    .await
-                    .unwrap_or((false, false, false));
-                if !author_consent.0 || !author_consent.2 {
-                    continue;
-                }
-                let Ok(author) =
-                    discord_bot_get(&state, &format!("/guilds/{guild_id}/members/{author_id}"))
-                        .await
-                else {
-                    continue;
-                };
-                let author_name = author
-                    .get("nick")
-                    .and_then(Value::as_str)
-                    .or(author["user"]["global_name"].as_str())
-                    .or(author["user"]["username"].as_str())
-                    .unwrap_or("Member");
-                let mut comments_out = Vec::new();
-                if let Ok(comments) = state
-                    .store
-                    .wall_comments(guild_num, user_num, post_id, 0)
-                    .await
-                {
-                    for (comment_author, comment_text, comment_at) in
-                        comments.into_iter().rev().take(3)
-                    {
-                        let Ok(comment_num) = comment_author.parse::<u64>() else {
-                            continue;
+
+    let parsed_gid = guild_id.parse::<u64>().ok().map(GuildId::new);
+    let mut guild_name = guild_id.clone();
+    let mut member_count = 0_u64;
+    let mut roles: Vec<DiscordRoleStub> = Vec::new();
+    let mut channels: Vec<DiscordChannelStub> = Vec::new();
+
+    if let Some(gid) = parsed_gid {
+        if let Some(cache) = state.bot.serenity_cache.read().await.as_ref() {
+            if let Some(cached) = cache.guild(gid) {
+                guild_name = cached.name.clone();
+                member_count = cached.member_count;
+                roles = cached
+                    .roles
+                    .values()
+                    .map(|r| DiscordRoleStub {
+                        id: r.id.to_string(),
+                        name: r.name.clone(),
+                        managed: r.managed,
+                    })
+                    .collect();
+                channels = cached
+                    .channels
+                    .values()
+                    .filter_map(|c| {
+                        let kind = match c.kind {
+                            ChannelType::Text | ChannelType::News | ChannelType::Forum => "text",
+                            ChannelType::Voice | ChannelType::Stage => "voice",
+                            _ => return None,
                         };
-                        let share = state
-                            .store
-                            .public_profile_consent(guild_num, comment_num)
-                            .await
-                            .unwrap_or((false, false, false));
-                        if !share.0 || !share.2 {
-                            continue;
-                        }
-                        if let Ok(comment_member) = discord_bot_get(
-                            &state,
-                            &format!("/guilds/{guild_id}/members/{comment_author}"),
-                        )
-                        .await
-                        {
-                            let name = comment_member
-                                .get("nick")
-                                .and_then(Value::as_str)
-                                .or(comment_member["user"]["global_name"].as_str())
-                                .or(comment_member["user"]["username"].as_str())
-                                .unwrap_or("Member");
-                            comments_out.push(json!({"author":{"id":comment_author,"display_name":name},"text":comment_text,"created_at":comment_at}));
+                        Some(DiscordChannelStub {
+                            id: c.id.to_string(),
+                            name: c.name.clone(),
+                            kind: kind.to_string(),
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    let mut guard = state.bot.db.write().await;
+    let guild = guard.guilds.entry(guild_id.clone()).or_default();
+    if guild_name != guild_id {
+        guild.name = Some(guild_name.clone());
+    } else if let Some(stored_name) = &guild.name {
+        guild_name = stored_name.clone();
+    }
+    if member_count == 0 {
+        member_count = guild.member_count.max(guild.stats.tracked_members);
+    } else {
+        guild.member_count = member_count;
+    }
+
+    Json(json!({
+        "guild": { "id": guild_id, "name": guild_name, "member_count": member_count },
+        "stats": guild.stats,
+        "roles": roles,
+        "channels": channels,
+        "settings": guild.settings,
+    }))
+    .into_response()
+}
+
+async fn api_patch_guild_settings(
+    State(state): State<WebState>,
+    Path(guild_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<PatchPayload>,
+) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    };
+    if !validate_csrf(&headers, &session) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Invalid CSRF token." })),
+        )
+            .into_response();
+    }
+    if !user_can_manage_guild(&state, &session, &guild_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Manage Server permission required." })),
+        )
+            .into_response();
+    }
+    if body.patch.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No settings changed." })),
+        )
+            .into_response();
+    }
+    if body.patch.len() > MAX_SETTINGS_PATCH_KEYS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Save at most 30 changed settings at a time." })),
+        )
+            .into_response();
+    }
+
+    let change_count = body.patch.len();
+    let (updated, guild_label): (GuildSettings, String) = {
+        let mut guard = state.bot.db.write().await;
+        let guild = guard.guilds.entry(guild_id.clone()).or_default();
+        let mut merged =
+            serde_json::to_value(&guild.settings).unwrap_or(Value::Object(Default::default()));
+        if let Some(obj) = merged.as_object_mut() {
+            for (k, v) in body.patch {
+                if obj.contains_key(&k) {
+                    obj.insert(k, v);
+                } else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("Unknown setting \"{k}\".") })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        match serde_json::from_value::<GuildSettings>(merged) {
+            Ok(mut parsed) => {
+                parsed.daily_reset_hour = parsed.daily_reset_hour.clamp(0, 23);
+                parsed.antiraid_join_threshold = parsed.antiraid_join_threshold.max(1);
+                parsed.jail_duration_minutes = parsed.jail_duration_minutes.max(1);
+                parsed.daily_reward_amount = parsed.daily_reward_amount.max(0);
+                parsed.xp_cooldown_seconds = parsed.xp_cooldown_seconds.max(0);
+                guild.settings = parsed.clone();
+                (
+                    parsed,
+                    guild.name.clone().unwrap_or_else(|| guild_id.clone()),
+                )
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid settings value: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    state
+        .bot
+        .push_audit_log(
+            &guild_id,
+            "settings_updated",
+            &session.display_name,
+            &guild_label,
+            &format!("Updated {change_count} setting(s)"),
+        )
+        .await;
+    Json(json!({ "settings": updated })).into_response()
+}
+
+async fn api_get_logs(
+    State(state): State<WebState>,
+    Path(guild_id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    };
+    if !user_can_manage_guild(&state, &session, &guild_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Manage Server permission required." })),
+        )
+            .into_response();
+    }
+    let guard = state.bot.db.read().await;
+    let logs = guard
+        .guilds
+        .get(&guild_id)
+        .map(|g| g.logs.clone())
+        .unwrap_or_default();
+    Json(json!({ "logs": logs })).into_response()
+}
+
+async fn api_get_music(
+    State(state): State<WebState>,
+    Path(guild_id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if decode_session_cookie(&state.config.session_secret, &headers).is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    }
+    let guard = state.bot.music.read().await;
+    let music = guard
+        .get(&guild_id)
+        .cloned()
+        .unwrap_or_else(|| MusicState::empty(guild_id));
+    Json(music).into_response()
+}
+
+async fn api_music_action(
+    State(state): State<WebState>,
+    Path(guild_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<MusicActionPayload>,
+) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    };
+    if !validate_csrf(&headers, &session) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Invalid CSRF token." })),
+        )
+            .into_response();
+    }
+    let settings = state.bot.get_or_init_guild_settings(&guild_id).await;
+    if !settings.music_queue_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Music queue is disabled in server settings." })),
+        )
+            .into_response();
+    }
+
+    let discord_gid = guild_id.parse::<u64>().ok().map(GuildId::new);
+
+    match body.action.as_str() {
+        "toggle_pause" => {
+            let paused = {
+                let mut map = state.bot.music.write().await;
+                let entry = map
+                    .entry(guild_id.clone())
+                    .or_insert_with(|| MusicState::empty(&guild_id));
+                if entry.current.is_some() {
+                    entry.is_paused = !entry.is_paused;
+                    entry.is_playing = !entry.is_paused;
+                }
+                entry.is_paused
+            };
+            if let Some(handle) = state.bot.track_handles.read().await.get(&guild_id) {
+                if paused {
+                    let _ = handle.pause();
+                } else {
+                    let _ = handle.play();
+                }
+            }
+        }
+        "skip" => {
+            if let Some(handle) = state.bot.track_handles.write().await.remove(&guild_id) {
+                let _ = handle.stop();
+            } else {
+                let next_track = {
+                    let mut map = state.bot.music.write().await;
+                    let entry = map
+                        .entry(guild_id.clone())
+                        .or_insert_with(|| MusicState::empty(&guild_id));
+                    if entry.loop_mode == LoopMode::Queue {
+                        if let Some(curr) = entry.current.take() {
+                            entry.queue.push(curr);
                         }
                     }
+                    let next = if entry.queue.is_empty() {
+                        None
+                    } else {
+                        Some(entry.queue.remove(0))
+                    };
+                    entry.current = next.clone();
+                    entry.is_playing = entry.current.is_some();
+                    entry.is_paused = false;
+                    next
+                };
+                if let (Some(track), Some(gid)) = (next_track, discord_gid) {
+                    if let Some(manager) = state.bot.songbird.read().await.clone() {
+                        let _ =
+                            start_playback_with_manager(&manager, &state.bot, gid, &track).await;
+                    }
                 }
-                let likes: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM wall_likes WHERE guild_id=? AND post_id=?",
-                )
-                .bind(&guild_id)
-                .bind(post_id)
-                .fetch_one(&state.store.pool)
-                .await
-                .unwrap_or(0);
-                wall.push(json!({"author":{"id":author_id,"display_name":author_name},"text":text,"created_at":created_at,"likes":likes,"comments":comments_out}));
             }
         }
-    }
-    let mut profile = json!({"id":user_id,"guild":guild_info(&guild),"display_name":display,"avatar_url":avatar,"level":xp/500+1,"total_xp":xp,
-        "xp_into":xp%500,"xp_required":500,"messages":messages,"badges":[],"friend_count":friends.len(),"status_text":status_text,"mood":mood,
-        "relationship":relationship,"wall":wall,"updated_at":chrono::Utc::now().timestamp(),
-        "economy":if settings["economy_enabled"]==true{json!({"balance":coins,"currency":settings["currency_name"].as_str().unwrap_or("sparks"),"badges":[]})}else{Value::Null},
-        "voice_seconds":voice});
-    if !friends.is_empty() {
-        profile["friends"] = Value::Array(friends);
-    }
-    let mut response = Json(profile).into_response();
-    if origin == Some(site.as_str()) {
-        response.headers_mut().insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_str(&site).unwrap(),
-        );
-        response
-            .headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("Origin"));
-    }
-    Ok(response)
-}
-
-async fn public_options(headers: HeaderMap) -> Response {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::NO_CONTENT;
-    if let (Some(origin), Ok(site)) = (
-        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
-        site_url(),
-    ) {
-        if origin == site {
-            response.headers_mut().insert(
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_str(&site).unwrap(),
-            );
-            response
-                .headers_mut()
-                .insert(header::VARY, HeaderValue::from_static("Origin"));
-            response.headers_mut().insert(
-                header::ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET, HEAD, OPTIONS"),
-            );
+        "stop" => {
+            state.bot.track_handles.write().await.remove(&guild_id);
+            state
+                .bot
+                .music
+                .write()
+                .await
+                .insert(guild_id.clone(), MusicState::empty(&guild_id));
+            if let (Some(gid), Some(manager)) = (discord_gid, state.bot.songbird.read().await.clone())
+            {
+                if let Some(lock) = manager.get(gid) {
+                    let mut handler = lock.lock().await;
+                    handler.stop();
+                }
+                let _ = manager.remove(gid).await;
+            }
         }
-    }
-    security_headers(response.headers_mut());
-    response
-}
-
-async fn dashboard_page() -> Response {
-    let html = include_str!("assets/dashboard-app.html")
-        .replace("=\"styles.css\"", "=\"/dashboard/assets/styles.css\"")
-        .replace("=\"theme.css\"", "=\"/dashboard/assets/theme.css\"")
-        .replace("=\"dashboard.css\"", "=\"/dashboard/assets/dashboard.css\"")
-        .replace("=\"config.js\"", "=\"/dashboard/assets/config.js\"")
-        .replace("=\"dashboard.js\"", "=\"/dashboard/assets/dashboard.js\"");
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
-}
-async fn profile_page() -> Response {
-    let html = include_str!("assets/profile.html")
-        .replace("=\"styles.css\"", "=\"/dashboard/assets/styles.css\"")
-        .replace("=\"theme.css\"", "=\"/dashboard/assets/theme.css\"")
-        .replace("=\"dashboard.css\"", "=\"/dashboard/assets/dashboard.css\"")
-        .replace("=\"config.js\"", "=\"/dashboard/assets/config.js\"")
-        .replace("=\"profile.js\"", "=\"/dashboard/assets/profile.js\"");
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
-}
-async fn static_asset(Path(name): Path<String>) -> WebResult<Response> {
-    let (body, mime) = match name.as_str() {
-        "dashboard.css" => (
-            include_str!("assets/dashboard.css"),
-            "text/css; charset=utf-8",
-        ),
-        "styles.css" => (include_str!("assets/styles.css"), "text/css; charset=utf-8"),
-        "theme.css" => (include_str!("assets/theme.css"), "text/css; charset=utf-8"),
-        "dashboard.js" => (
-            include_str!("assets/dashboard.js"),
-            "text/javascript; charset=utf-8",
-        ),
-        "profile.js" => (
-            include_str!("assets/profile.js"),
-            "text/javascript; charset=utf-8",
-        ),
-        "config.js" => {
-            let config = json!({"apiBase":env::var("DASHBOARD_BASE_URL").ok(),"publicSiteUrl":env::var("PUBLIC_SITE_URL").unwrap_or_else(|_|"https://esil.life".into())});
-            let body = format!(
-                "window.VIVIAN_CONFIG={};",
-                serde_json::to_string(&config).unwrap_or_else(|_| "{}".into())
-            );
-            return Ok((
-                [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                body,
+        "shuffle" => {
+            let mut map = state.bot.music.write().await;
+            if let Some(entry) = map.get_mut(&guild_id) {
+                let mut rng = rand::thread_rng();
+                entry.queue.shuffle(&mut rng);
+            }
+        }
+        "toggle_247" => {
+            let mut map = state.bot.music.write().await;
+            let entry = map
+                .entry(guild_id.clone())
+                .or_insert_with(|| MusicState::empty(&guild_id));
+            entry.stay_247 = !entry.stay_247;
+        }
+        "set_volume" => {
+            let Some(vol) = body.volume else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Volume must be between 0 and 200%." })),
+                )
+                    .into_response();
+            };
+            if !(0..=200).contains(&vol) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Volume must be between 0 and 200%." })),
+                )
+                    .into_response();
+            }
+            let vol_u8 = vol as u8;
+            {
+                let mut map = state.bot.music.write().await;
+                let entry = map
+                    .entry(guild_id.clone())
+                    .or_insert_with(|| MusicState::empty(&guild_id));
+                entry.volume = vol_u8;
+            }
+            if let Some(handle) = state.bot.track_handles.read().await.get(&guild_id) {
+                let _ = handle.set_volume(f32::from(vol_u8) / 100.0);
+            }
+        }
+        "set_loop" => {
+            if let Some(mode) = body.loop_mode {
+                let mut map = state.bot.music.write().await;
+                let entry = map
+                    .entry(guild_id.clone())
+                    .or_insert_with(|| MusicState::empty(&guild_id));
+                entry.loop_mode = mode;
+            }
+        }
+        "enqueue" => {
+            let raw_query = body.query.unwrap_or_default().trim().to_string();
+            if raw_query.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Enter a track name or URL." })),
+                )
+                    .into_response();
+            }
+            let track = resolve_track_metadata(
+                &state.bot.http_client,
+                &state.config.ytdlp_bin,
+                &raw_query,
+                &session.display_name,
             )
-                .into_response());
+            .await
+            .unwrap_or_else(|_| MusicTrack {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: raw_query.clone(),
+                artist: detect_platform(&raw_query).to_string(),
+                source_url: raw_query.clone(),
+                source_platform: detect_platform(&raw_query).to_string(),
+                duration_seconds: 180,
+                requested_by: session.display_name.clone(),
+            });
+
+            let started_now = {
+                let mut map = state.bot.music.write().await;
+                let entry = map
+                    .entry(guild_id.clone())
+                    .or_insert_with(|| MusicState::empty(&guild_id));
+                if entry.current.is_none() {
+                    entry.current = Some(track.clone());
+                    entry.is_playing = true;
+                    entry.is_paused = false;
+                    true
+                } else {
+                    entry.queue.push(track.clone());
+                    false
+                }
+            };
+            if started_now {
+                if let (Some(gid), Some(manager)) =
+                    (discord_gid, state.bot.songbird.read().await.clone())
+                {
+                    if manager.get(gid).is_some() {
+                        let _ =
+                            start_playback_with_manager(&manager, &state.bot, gid, &track).await;
+                    }
+                }
+            }
         }
-        _ => return Err(WebError::new(StatusCode::NOT_FOUND, "Asset not found.")),
-    };
-    Ok(([(header::CONTENT_TYPE, mime)], body).into_response())
+        "remove" => {
+            if let Some(tid) = body.track_id {
+                let mut map = state.bot.music.write().await;
+                if let Some(entry) = map.get_mut(&guild_id) {
+                    entry.queue.retain(|t| t.id != tid);
+                }
+            }
+        }
+        "clear" => {
+            let mut map = state.bot.music.write().await;
+            if let Some(entry) = map.get_mut(&guild_id) {
+                entry.queue.clear();
+            }
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Unknown music action." })),
+            )
+                .into_response();
+        }
+    }
+
+    let snapshot = state
+        .bot
+        .music
+        .read()
+        .await
+        .get(&guild_id)
+        .cloned()
+        .unwrap_or_else(|| MusicState::empty(guild_id));
+    Json(snapshot).into_response()
 }
 
-async fn health(State(state): State<Arc<WebState>>) -> Response {
-    let ready = state.discord_ready.load(Ordering::Relaxed);
-    let storage_ready = sqlx::query("SELECT 1")
-        .execute(&state.store.pool)
-        .await
-        .is_ok();
-    let status = if ready && storage_ready {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+async fn api_public_directory(State(state): State<WebState>) -> impl IntoResponse {
+    let guard = state.bot.db.read().await;
+    let mut profiles = Vec::new();
+    for (gid, guild) in &guard.guilds {
+        if !guild.settings.public_profiles_enabled {
+            continue;
+        }
+        let gname = guild.name.clone().unwrap_or_else(|| gid.clone());
+        for member in guild.members.values() {
+            if !member.public_profile {
+                continue;
+            }
+            profiles.push(json!({
+                "guild_id": gid,
+                "guild_name": gname,
+                "member_id": member.id,
+                "display_name": member.display_name,
+                "level": member.level,
+                "avatar_url": member.avatar_url,
+            }));
+        }
+    }
+    Json(json!({ "profiles": profiles })).into_response()
+}
+
+async fn api_public_profile(
+    State(state): State<WebState>,
+    Path((guild_id, member_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let guard = state.bot.db.read().await;
+    let Some(guild) = guard.guilds.get(&guild_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Server not found." })),
+        )
+            .into_response();
     };
-    (
-        status,
-        Json(json!({
-            "discord_ready":ready,
-            "revision":env::var("DEPLOY_REVISION").unwrap_or_default(),
-            "storage":{"ready":storage_ready,"backend":"sqlite"},
-            "web_dashboard":{"ready":true},
-            "bot_id":state.bot_id
-        })),
-    )
+    if !guild.settings.public_profiles_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Public profiles are disabled on this server." })),
+        )
+            .into_response();
+    }
+    let Some(member) = guild.members.get(&member_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "No public profile was found for this member ID." })),
+        )
+            .into_response();
+    };
+    if !member.public_profile {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "This member has not published their public profile." })),
+        )
+            .into_response();
+    }
+
+    let guild_name = guild.name.clone().unwrap_or_else(|| guild_id.clone());
+    let payload = PublicProfileResponse {
+        id: &member.id,
+        display_name: &member.display_name,
+        avatar_url: &member.avatar_url,
+        guild: json!({ "id": guild_id, "name": guild_name }),
+        mood: &member.mood,
+        status_text: &member.status_text,
+        level: member.level,
+        messages: member.messages,
+        total_xp: member.total_xp,
+        friend_count: member.friends.len(),
+        xp_into: member.xp_into,
+        xp_required: member.xp_required.max(1),
+        badges: &member.badges,
+        economy: json!({
+            "balance": member.balance,
+            "currency_name": guild.settings.currency_name,
+        }),
+        relationship: &member.relationship,
+        friends: &member.friends,
+        wall: &member.wall,
+    };
+
+    Json(payload).into_response()
+}
+
+async fn api_wall_post(
+    State(state): State<WebState>,
+    Path((guild_id, member_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<WallPostInput>,
+) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Sign in with Discord to post on walls." })),
+        )
+            .into_response();
+    };
+    if !validate_csrf(&headers, &session) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Invalid CSRF token." })),
+        )
+            .into_response();
+    }
+    let text = body.text.trim().to_string();
+    if text.is_empty() || text.len() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Wall message must be 1–500 characters." })),
+        )
+            .into_response();
+    }
+
+    {
+        let mut guard = state.bot.db.write().await;
+        let Some(guild) = guard.guilds.get_mut(&guild_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Server not found." })),
+            )
+                .into_response();
+        };
+        let Some(member) = guild.members.get_mut(&member_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Profile not found." })),
+            )
+                .into_response();
+        };
+        member.wall.insert(
+            0,
+            WallPost {
+                id: uuid::Uuid::new_v4().to_string(),
+                author: MemberStub {
+                    id: session.user_id,
+                    display_name: session.display_name,
+                },
+                text,
+                likes: 0,
+                liked_by: Vec::new(),
+                created_at: Utc::now(),
+                comments: Vec::new(),
+            },
+        );
+        member.wall.truncate(30);
+    }
+    let _ = state.bot.persist().await;
+    api_public_profile(State(state), Path((guild_id, member_id)))
+        .await
         .into_response()
 }
 
-fn contact() -> String {
-    env::var("CONTACT_EMAIL")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env::var("SUPPORT_SERVER_URL").ok().filter(|v| !v.trim().is_empty()))
-        .map(|v| html_escape::encode_text(v.trim()).to_string())
-        .unwrap_or_else(|| "Discord: yoki".to_owned())
-}
-
-fn html_response(html: String) -> Response {
-    let mut response = ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
-    // Static legal pages only need inline styles; scripts stay forbidden.
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"),
-    );
-    response
-}
-
-async fn privacy_page() -> Response {
-    html_response(legal::privacy_html(&contact()))
-}
-
-async fn terms_page() -> Response {
-    html_response(legal::terms_html(&contact()))
-}
-
-async fn topgg_webhook(
-    State(state): State<Arc<WebState>>,
+async fn api_wall_like(
+    State(state): State<WebState>,
+    Path((guild_id, member_id, post_id)): Path<(String, String, String)>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let signature = headers
-        .get("x-topgg-signature")
-        .and_then(|v| v.to_str().ok());
-    let authorization = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    if !crate::topgg::verify_webhook(signature, authorization, &body, chrono::Utc::now().timestamp())
+) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Sign in with Discord to like posts." })),
+        )
+            .into_response();
+    };
+    if !validate_csrf(&headers, &session) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Invalid CSRF token." })),
+        )
+            .into_response();
+    }
     {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if let Some(vote) = crate::topgg::parse_vote(&body) {
-        if let Err(error) = state
-            .store
-            .record_vote(vote.user_id, chrono::Utc::now().timestamp(), vote.weekend)
-            .await
+        let mut guard = state.bot.db.write().await;
+        if let Some(member) = guard
+            .guilds
+            .get_mut(&guild_id)
+            .and_then(|g| g.members.get_mut(&member_id))
         {
-            warn!(%error, "could not store a top.gg vote");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            if let Some(post) = member.wall.iter_mut().find(|p| p.id == post_id) {
+                if let Some(pos) = post.liked_by.iter().position(|u| u == &session.user_id) {
+                    post.liked_by.remove(pos);
+                    post.likes = post.likes.saturating_sub(1);
+                } else {
+                    post.liked_by.push(session.user_id);
+                    post.likes += 1;
+                }
+            }
         }
-        info!(user_id = vote.user_id, "recorded a top.gg vote");
     }
-    StatusCode::NO_CONTENT.into_response()
-}
-
-async fn root(State(state): State<Arc<WebState>>) -> Response {
-    html_response(legal::home_html(state.bot_id))
-}
-
-pub async fn start(
-    config: &Config,
-    store: Store,
-    http: reqwest::Client,
-    bot_id: u64,
-    discord_ready: Arc<AtomicBool>,
-) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let port = env::var("PORT")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(10000);
-    let bind = env::var("WEB_BIND").unwrap_or_else(|_| "0.0.0.0".into());
-    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
-    let state = Arc::new(WebState {
-        store,
-        http,
-        bot_token: config.discord_token.clone(),
-        bot_id,
-        discord_ready,
-        sessions: Arc::new(RwLock::new(HashMap::new())),
-        request_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-    });
-    let app = Router::new()
-        .route("/", get(root))
-        .route("/healthz", get(health))
-        .route("/privacy", get(privacy_page))
-        .route("/terms", get(terms_page))
-        .route("/topgg/webhook", post(topgg_webhook))
-        .route("/dashboard", get(dashboard_page))
-        .route("/dashboard/", get(dashboard_page))
-        .route("/dashboard/assets/{name}", get(static_asset))
-        .route("/profile/{guild_id}/{user_id}", get(profile_page))
-        .route("/auth/login", get(oauth_login))
-        .route("/auth/callback", get(oauth_callback))
-        .route("/auth/logout", post(logout))
-        .route("/api/session", get(api_session))
-        .route("/api/guilds", get(guild_list))
-        .route("/api/guilds/{guild_id}", get(guild_details))
-        .route("/api/guilds/{guild_id}/settings", post(update_settings))
-        .route(
-            "/api/public/guilds/{guild_id}/members/{user_id}",
-            get(public_profile).options(public_options),
-        )
-        .layer(DefaultBodyLimit::max(32_768))
-        .layer(middleware::from_fn_with_state(state.clone(), no_cache))
-        .with_state(state);
-    info!(%bind,port,"Rust dashboard/API listening");
-    Ok(tokio::spawn(async move {
-        if let Err(error) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
+    let _ = state.bot.persist().await;
+    api_public_profile(State(state), Path((guild_id, member_id)))
         .await
-        {
-            warn!(%error,"dashboard/API server stopped");
+        .into_response()
+}
+
+async fn api_update_own_profile(
+    State(state): State<WebState>,
+    Path((guild_id, member_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ProfileUpdateInput>,
+) -> impl IntoResponse {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    };
+    if !validate_csrf(&headers, &session) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Invalid CSRF token." })),
+        )
+            .into_response();
+    }
+    if session.user_id != member_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "You can only edit your own profile." })),
+        )
+            .into_response();
+    }
+    {
+        let mut guard = state.bot.db.write().await;
+        let guild = guard.guilds.entry(guild_id.clone()).or_default();
+        let member = guild
+            .members
+            .entry(member_id.clone())
+            .or_insert_with(|| MemberRecord {
+                id: member_id.clone(),
+                display_name: session.display_name.clone(),
+                public_profile: true,
+                level: 1,
+                xp_required: 150,
+                ..Default::default()
+            });
+        if let Some(pub_flag) = body.public_profile {
+            member.public_profile = pub_flag;
         }
-    }))
+        if let Some(mood) = body.mood {
+            let trimmed = mood.trim().to_string();
+            member.mood = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(status_text) = body.status_text {
+            let trimmed = status_text.trim().to_string();
+            member.status_text = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+    }
+    let _ = state.bot.persist().await;
+    api_public_profile(State(state), Path((guild_id, member_id)))
+        .await
+        .into_response()
+}
+
+pub fn build_router(state: WebState) -> Router {
+    let dist = state.config.frontend_dist_dir.clone();
+    let index_html = dist.join("index.html");
+
+    Router::new()
+        .route("/api/health", get(api_health))
+        .route("/api/session", get(api_session))
+        .route("/auth/login", get(auth_login_get))
+        .route("/auth/callback", get(auth_callback))
+        .route("/auth/logout", post(auth_logout))
+        .route("/api/guilds", get(api_list_guilds))
+        .route("/api/guilds/:id", get(api_get_guild))
+        .route("/api/guilds/:id/settings", post(api_patch_guild_settings))
+        .route("/api/guilds/:id/logs", get(api_get_logs))
+        .route("/api/guilds/:id/music", get(api_get_music))
+        .route("/api/guilds/:id/music/action", post(api_music_action))
+        .route("/api/public/directory", get(api_public_directory))
+        .route(
+            "/api/public/guilds/:guild_id/members/:member_id",
+            get(api_public_profile),
+        )
+        .route(
+            "/api/public/guilds/:guild_id/members/:member_id/wall",
+            post(api_wall_post),
+        )
+        .route(
+            "/api/public/guilds/:guild_id/members/:member_id/wall/:post_id/like",
+            post(api_wall_like),
+        )
+        .route(
+            "/api/public/guilds/:guild_id/members/:member_id/profile",
+            post(api_update_own_profile),
+        )
+        .fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index_html)))
+        .with_state(state)
 }

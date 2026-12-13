@@ -1,813 +1,419 @@
-use super::Context;
-use anyhow::{anyhow, Result};
+use crate::commands::{Context, Error};
+use crate::models::MemberRecord;
 use chrono::{Duration, Utc};
-use poise::serenity_prelude as serenity;
+use poise::serenity_prelude::{
+    PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId, Timestamp, User,
+};
 
-async fn require_permission(ctx: Context<'_>, required: serenity::Permissions) -> Result<bool> {
-    if ctx.guild_id().is_none() {
-        crate::ui::say(ctx, "Эта команда доступна только на сервере.").await?;
-        return Ok(false);
-    }
-    let Some(member) = ctx.author_member().await else {
-        crate::ui::say(ctx, "Не удалось проверить права участника.").await?;
-        return Ok(false);
-    };
-    let Some(channel) = ctx.guild_channel().await else {
-        crate::ui::say(ctx, "Не удалось проверить права канала.").await?;
-        return Ok(false);
-    };
-    let Some(permissions) = ctx
-        .guild()
-        .map(|guild_cache| guild_cache.user_permissions_in(&channel, &member))
-    else {
-        crate::ui::say(ctx, "Не удалось проверить права сервера.").await?;
-        return Ok(false);
-    };
-    if !permissions.contains(required) {
-        crate::ui::say(
-            ctx,
-            format!(
-                "Для запуска `/{}` тебе нужно право **{}** на сервере. Это право проверяется у тебя, а права Vivian настраиваются отдельно.",
-                ctx.command().name,
-                crate::permissions::describe(required).trim_end()
-            ),
-        )
-        .await?;
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-async fn require_bot_permission(ctx: Context<'_>, required: serenity::Permissions) -> Result<bool> {
-    let Some(channel) = ctx.guild_channel().await else {
-        crate::ui::say(ctx, "Не удалось проверить права Vivian в этом канале.").await?;
-        return Ok(false);
-    };
-    let bot_id = serenity::UserId::new(ctx.data().bot_user_id);
-    let bot_missing_permission = ctx.guild().and_then(|guild| {
-        guild.members.get(&bot_id).map(|bot_member| {
-            !guild
-                .user_permissions_in(&channel, bot_member)
-                .contains(required)
-        })
-    });
-    // If the bot member is not cached, let Discord perform the operation; the
-    // centralized REST error handler will explain a rejected permission.
-    if bot_missing_permission == Some(true) {
-        crate::ui::say(
-            ctx,
-            format!(
-                "Роли Vivian не хватает права **{}** для команды `/{}`. Выдай это конкретное право роли Vivian и проверь переопределения прав канала. `Administrator` не требуется.",
-                crate::permissions::describe(required).trim_end(),
-                ctx.command().name
-            ),
-        )
-        .await?;
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-/// Mirror a moderation action into the configured mod-log channel (best effort).
-async fn modlog_post(ctx: Context<'_>, text: String) {
-    if let Some(guild) = ctx.guild_id() {
-        crate::modules::community::modlog(ctx.serenity_context(), ctx.data(), guild, &text).await;
-    }
-}
-
-fn clip_reason(reason: &str) -> String {
-    // Discord rejects audit-log reasons longer than 512 characters.
-    reason.trim().chars().take(400).collect()
-}
-
-async fn author_has(ctx: Context<'_>, required: serenity::Permissions) -> bool {
-    let Some(member) = ctx.author_member().await else {
-        return false;
-    };
-    let Some(channel) = ctx.guild_channel().await else {
-        return false;
-    };
-    ctx.guild()
-        .map(|guild_cache| {
-            guild_cache
-                .user_permissions_in(&channel, &member)
-                .contains(required)
-        })
-        .unwrap_or(false)
-}
-
-/// Refuse actions on yourself, on Vivian, on the server owner and on anyone whose
-/// highest role is not below the moderator's highest role.
-async fn check_target(ctx: Context<'_>, target: &serenity::User) -> Result<bool> {
-    let guild_id = guild(ctx)?;
-    if target.id == ctx.author().id {
-        crate::ui::say(ctx, "Нельзя применить это действие к самому себе.").await?;
-        return Ok(false);
-    }
-    if target.id.get() == ctx.data().bot_user_id {
-        crate::ui::say(ctx, "Это действие нельзя применить к Vivian.").await?;
-        return Ok(false);
-    }
-    let target_member = guild_id.member(ctx.serenity_context(), target.id).await.ok();
-    let Some(author_member) = ctx.author_member().await else {
-        crate::ui::say(ctx, "Не удалось проверить роли участника.").await?;
-        return Ok(false);
-    };
-    let verdict = {
-        let Some(guild_cache) = ctx.guild() else {
-            return Ok(true);
-        };
-        if guild_cache.owner_id == target.id {
-            Some("Нельзя применить это действие к владельцу сервера.")
-        } else if guild_cache.owner_id == ctx.author().id {
-            None
-        } else {
-            let top = |member: &serenity::Member| {
-                member
-                    .roles
-                    .iter()
-                    .filter_map(|id| guild_cache.roles.get(id))
-                    .map(|role| role.position)
-                    .max()
-                    .unwrap_or(0)
-            };
-            target_member.as_ref().and_then(|target| {
-                (top(target) >= top(&author_member)).then_some(
-                    "Высшая роль этого участника не ниже твоей, поэтому действие недоступно.",
-                )
-            })
-        }
-    };
-    if let Some(message) = verdict {
-        crate::ui::say(ctx, message).await?;
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-fn guild(ctx: Context<'_>) -> Result<serenity::GuildId> {
-    ctx.guild_id()
-        .ok_or_else(|| anyhow!("Эта команда доступна только на сервере."))
-}
-
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "MODERATE_MEMBERS")]
+#[doc = "Warn a member and record it in the audit log"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MODERATE_MEMBERS"
+)]
 pub async fn warn(
     ctx: Context<'_>,
-    #[description = "Участник"] user: serenity::User,
-    #[description = "Причина предупреждения"]
-    #[rest]
-    reason: String,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
+    #[description = "Member to warn"] user: User,
+    #[description = "Reason"] reason: String,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    let state = &ctx.data().state;
+    {
+        let mut guard = state.db.write().await;
+        let guild = guard.guilds.entry(guild_id.clone()).or_default();
+        let member = guild
+            .members
+            .entry(user.id.to_string())
+            .or_insert_with(|| MemberRecord {
+                id: user.id.to_string(),
+                display_name: user.name.clone(),
+                ..Default::default()
+            });
+        member.warnings.push(reason.clone());
     }
-    let guild = guild(ctx)?;
-    if !check_target(ctx, &user).await? {
-        return Ok(());
-    }
-    let reason = clip_reason(&reason);
-    let reason = reason.as_str();
-    if reason.is_empty() {
-        anyhow::bail!("Укажи причину предупреждения.");
-    }
-    ctx.data()
-        .store
-        .add_warning(guild.get(), user.id.get(), ctx.author().id.get(), reason)
+    state
+        .push_audit_log(&guild_id, "warn", &ctx.author().name, &user.name, &reason)
+        .await;
+    ctx.say(format!("Warned **{}**: {reason}", user.name))
         .await?;
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "warn",
-            Some(user.id.get()),
-            None,
-            reason,
-        )
-        .await?;
-    let count = ctx
-        .data()
-        .store
-        .warning_count(guild.get(), user.id.get())
-        .await?;
-    let settings = super::settings(ctx).await;
-    let step = settings["moderate_warning_ladder"]
-        .as_array()
-        .and_then(|steps| {
-            steps
-                .iter()
-                .filter(|step| step["count"].as_i64().is_some_and(|n| n <= count))
-                .next_back()
-                .cloned()
-        });
-    let escalation = match step {
-        None => String::new(),
-        Some(step) if step["action"] == "ban" => {
-            if !author_has(ctx, serenity::Permissions::BAN_MEMBERS).await {
-                format!(" · достигнут порог бана ({count} предупреждений); бан выполнит модератор с правом **Ban Members**")
-            } else {
-                match guild
-                    .ban_with_reason(
-                        ctx.serenity_context(),
-                        user.id,
-                        0,
-                        "Vivian warning ladder: ban threshold reached",
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        ctx.data()
-                            .store
-                            .log_moderation_action(
-                                guild.get(),
-                                ctx.author().id.get(),
-                                "warning_ladder_ban",
-                                Some(user.id.get()),
-                                None,
-                                &format!("{count} warnings"),
-                            )
-                            .await?;
-                        format!(" · сработал порог: бан за {count} предупреждений")
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error,user_id=user.id.get(),"warning ladder ban failed");
-                        " · порог бана достигнут, но Vivian не смогла его выполнить: роли бота нужно право **Ban Members**. Проверьте также иерархию ролей и переопределения прав".to_owned()
-                    }
-                }
-            }
-        }
-        Some(step) => {
-            let seconds = step["seconds"].as_i64().unwrap_or(3600).clamp(60, 2_419_200);
-            let until = serenity::Timestamp::from_unix_timestamp(
-                chrono::Utc::now().timestamp() + seconds,
-            )?;
-            match guild
-                .edit_member(
-                    ctx.serenity_context(),
-                    user.id,
-                    serenity::EditMember::new()
-                        .disable_communication_until_datetime(until)
-                        .audit_log_reason("Vivian warning ladder"),
-                )
-                .await
-            {
-                Ok(_) => {
-                    ctx.data()
-                        .store
-                        .add_timeout(guild.get(), user.id.get(), ctx.author().id.get())
-                        .await?;
-                    let minutes = seconds / 60;
-                    ctx.data()
-                        .store
-                        .log_moderation_action(
-                            guild.get(),
-                            ctx.author().id.get(),
-                            "warning_ladder_timeout",
-                            Some(user.id.get()),
-                            None,
-                            &format!("{count} warnings; {minutes} min"),
-                        )
-                        .await?;
-                    format!(" · авто-тайм-аут {minutes} мин. за {count} предупреждений")
-                }
-                Err(error) => {
-                    tracing::warn!(%error,user_id=user.id.get(),"warning ladder timeout failed");
-                    " · порог тайм-аута достигнут, но Vivian не смогла его выполнить: роли бота нужно право **Moderate Members**. Проверьте также, что роль Vivian выше роли участника и права канала не запрещают действие".to_owned()
-                }
-            }
-        }
-    };
-    modlog_post(ctx, format!("⚠️ <@{}> предупреждён модератором <@{}> (#{count}): {}", user.id.get(), ctx.author().id.get(), reason)).await;
-    crate::ui::say(
-        ctx,
-        format!(
-            "<@{}> получил предупреждение #{count}. Причина: {}{escalation}",
-            user.id.get(),
-            reason
-        ),
-    )
-    .await?;
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "MODERATE_MEMBERS")]
-pub async fn unwarn(
-    ctx: Context<'_>,
-    #[description = "Участник"] user: serenity::User,
-    #[description = "ID предупреждения"] warning_id: i64,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
-    }
-    let guild = guild(ctx)?;
-    anyhow::ensure!(
-        ctx.data()
-            .store
-            .remove_warning(guild.get(), user.id.get(), warning_id)
-            .await?,
-        "Предупреждение с таким ID не найдено."
-    );
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "unwarn",
-            Some(user.id.get()),
-            None,
-            &format!("warning #{warning_id}"),
-        )
-        .await?;
-    crate::ui::say(
-        ctx,
-        format!(
-            "Предупреждение `#{warning_id}` для <@{}> снято.",
-            user.id.get()
-        ),
-    )
-    .await?;
-    Ok(())
-}
-
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "MODERATE_MEMBERS")]
-pub async fn modlog(
-    ctx: Context<'_>,
-    #[description = "Количество записей (до 50)"] limit: Option<i64>,
-) -> Result<()> {
-    // This command reads Vivian's SQLite moderation log, not Discord's Audit Log.
-    if !require_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
-    }
-    let rows = ctx
-        .data()
-        .store
-        .moderation_log(guild(ctx)?.get(), limit.unwrap_or(20))
-        .await?;
-    if rows.is_empty() {
-        crate::ui::say(ctx, "Журнал действий пока пуст.").await?;
-        return Ok(());
-    }
-    let lines = rows
-        .into_iter()
-        .map(|(id, action, target, reason, at)| {
-            format!(
-                "`#{id}` · <t:{at}:R> · **{action}** · {} · {}",
-                target
-                    .map(|v| format!("<@{v}>"))
-                    .unwrap_or_else(|| "без участника".into()),
-                if reason.is_empty() {
-                    "без причины".into()
-                } else {
-                    reason
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    crate::ui::say(ctx, format!("**Последние действия модерации**\n{lines}")).await?;
-    Ok(())
-}
-
-#[poise::command(slash_command, prefix_command, aliases("warns"), guild_only, default_member_permissions = "MODERATE_MEMBERS")]
+#[doc = "View recorded warnings for a member"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MODERATE_MEMBERS"
+)]
 pub async fn warnings(
     ctx: Context<'_>,
-    #[description = "Участник"] user: serenity::User,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
-    }
-    let rows = ctx
-        .data()
-        .store
-        .warnings(guild(ctx)?.get(), user.id.get())
-        .await?;
-    if rows.is_empty() {
-        crate::ui::say(ctx, format!("У <@{}> нет предупреждений.", user.id.get())).await?;
-        return Ok(());
-    }
-    let content = rows
-        .into_iter()
-        .map(|(id, reason, at)| format!("`#{id}` · <t:{at}:R> · {reason}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    crate::ui::say(
-        ctx,
-        format!("**Предупреждения <@{}>**\n{content}", user.id.get()),
-    )
-    .await?;
-    Ok(())
-}
+    #[description = "Member to inspect"] user: User,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    let guard = ctx.data().state.db.read().await;
+    let list = guard
+        .guilds
+        .get(&guild_id)
+        .and_then(|g| g.members.get(&user.id.to_string()))
+        .map(|m| m.warnings.clone())
+        .unwrap_or_default();
 
-#[poise::command(slash_command, prefix_command, aliases("mute"), guild_only, default_member_permissions = "MODERATE_MEMBERS")]
-pub async fn timeout(
-    ctx: Context<'_>,
-    #[description = "Участник"] user: serenity::User,
-    #[description = "Минуты, от 1 до 40320"] minutes: u64,
-    #[description = "Причина"]
-    #[rest]
-    reason: String,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
-    }
-    if !require_bot_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
-    }
-    if !(1..=40_320).contains(&minutes) {
-        anyhow::bail!("Срок должен быть от 1 минуты до 28 дней.");
-    }
-    let guild = guild(ctx)?;
-    if !check_target(ctx, &user).await? {
-        return Ok(());
-    }
-    let reason = clip_reason(&reason);
-    let reason = reason.as_str();
-    let until = serenity::Timestamp::from_unix_timestamp(
-        (Utc::now() + Duration::minutes(minutes as i64)).timestamp(),
-    )?;
-    guild
-        .edit_member(
-            ctx.serenity_context(),
-            user.id,
-            serenity::EditMember::new()
-                .disable_communication_until_datetime(until)
-                .audit_log_reason(reason),
-        )
-        .await?;
-    ctx.data()
-        .store
-        .add_timeout(guild.get(), user.id.get(), ctx.author().id.get())
-        .await?;
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "timeout",
-            Some(user.id.get()),
-            None,
-            reason,
-        )
-        .await?;
-    crate::ui::say(
-        ctx,
-        format!(
-            "<@{}> получил тайм-аут на **{minutes} мин.** Причина: {}",
-            user.id.get(),
-            reason
-        ),
-    )
-    .await?;
-    Ok(())
-}
-
-#[poise::command(slash_command, prefix_command, aliases("unmute"), guild_only, default_member_permissions = "MODERATE_MEMBERS")]
-pub async fn untimeout(
-    ctx: Context<'_>,
-    #[description = "Участник"] user: serenity::User,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
-    }
-    if !require_bot_permission(ctx, serenity::Permissions::MODERATE_MEMBERS).await? {
-        return Ok(());
-    }
-    let guild = guild(ctx)?;
-    guild
-        .edit_member(
-            ctx.serenity_context(),
-            user.id,
-            serenity::EditMember::new().enable_communication(),
-        )
-        .await?;
-    ctx.data()
-        .store
-        .clear_timeout(guild.get(), user.id.get())
-        .await?;
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "untimeout",
-            Some(user.id.get()),
-            None,
-            "",
-        )
-        .await?;
-    crate::ui::say(
-        ctx,
-        format!("Тайм-аут Vivian для <@{}> снят.", user.id.get()),
-    )
-    .await?;
-    Ok(())
-}
-
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "KICK_MEMBERS")]
-pub async fn kick(
-    ctx: Context<'_>,
-    #[description = "Участник"] user: serenity::User,
-    #[description = "Причина"]
-    #[rest]
-    reason: String,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::KICK_MEMBERS).await? {
-        return Ok(());
-    }
-    if !require_bot_permission(ctx, serenity::Permissions::KICK_MEMBERS).await? {
-        return Ok(());
-    }
-    let guild = guild(ctx)?;
-    if !check_target(ctx, &user).await? {
-        return Ok(());
-    }
-    let reason = clip_reason(&reason);
-    guild
-        .kick_with_reason(ctx.serenity_context(), user.id, &reason)
-        .await?;
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "kick",
-            Some(user.id.get()),
-            None,
-            &reason,
-        )
-        .await?;
-    modlog_post(ctx, format!("👢 <@{}> кикнут модератором <@{}>: {}", user.id.get(), ctx.author().id.get(), reason)).await;
-    crate::ui::say(ctx, format!("<@{}> удалён с сервера.", user.id.get())).await?;
-    Ok(())
-}
-
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "BAN_MEMBERS")]
-pub async fn ban(
-    ctx: Context<'_>,
-    #[description = "Участник"] user: serenity::User,
-    #[description = "Причина"]
-    #[rest]
-    reason: String,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::BAN_MEMBERS).await? {
-        return Ok(());
-    }
-    if !require_bot_permission(ctx, serenity::Permissions::BAN_MEMBERS).await? {
-        return Ok(());
-    }
-    let guild = guild(ctx)?;
-    if !check_target(ctx, &user).await? {
-        return Ok(());
-    }
-    let reason = clip_reason(&reason);
-    guild
-        .ban_with_reason(ctx.serenity_context(), user.id, 0, &reason)
-        .await?;
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "ban",
-            Some(user.id.get()),
-            None,
-            &reason,
-        )
-        .await?;
-    modlog_post(ctx, format!("🔨 <@{}> заблокирован модератором <@{}>: {}", user.id.get(), ctx.author().id.get(), reason)).await;
-    crate::ui::say(
-        ctx,
-        format!("<@{}> заблокирован на сервере.", user.id.get()),
-    )
-    .await?;
-    Ok(())
-}
-
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "BAN_MEMBERS")]
-pub async fn unban(
-    ctx: Context<'_>,
-    #[description = "ID пользователя"] user_id: String,
-    #[description = "Причина"]
-    #[rest]
-    reason: Option<String>,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::BAN_MEMBERS).await? {
-        return Ok(());
-    }
-    if !require_bot_permission(ctx, serenity::Permissions::BAN_MEMBERS).await? {
-        return Ok(());
-    }
-    let guild = guild(ctx)?;
-    let user_id = user_id
-        .trim()
-        .trim_start_matches("<@")
-        .trim_end_matches('>')
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| anyhow!("Укажи числовой ID пользователя (его можно скопировать в Discord)."))?;
-    let reason = clip_reason(&reason.unwrap_or_else(|| "Снятие блокировки модератором".into()));
-    guild
-        .unban(ctx.serenity_context(), serenity::UserId::new(user_id))
-        .await?;
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "unban",
-            Some(user_id),
-            None,
-            &reason,
-        )
-        .await?;
-    crate::ui::say(ctx, format!("Блокировка пользователя `{user_id}` снята.")).await?;
-    Ok(())
-}
-
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "MANAGE_MESSAGES")]
-pub async fn clear(
-    ctx: Context<'_>,
-    #[description = "Число последних сообщений от 1 до 100"] amount: u8,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MANAGE_MESSAGES).await? {
-        return Ok(());
-    }
-    if !require_bot_permission(ctx, serenity::Permissions::MANAGE_MESSAGES).await? {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        (1..=100).contains(&amount),
-        "Количество должно быть от 1 до 100."
-    );
-    let _typing = ctx.defer_or_broadcast().await?;
-    let channel = ctx.channel_id();
-    let messages = channel
-        .messages(
-            ctx.serenity_context(),
-            serenity::GetMessages::new().limit(amount),
-        )
-        .await?;
-    let cutoff = Utc::now().timestamp() - 13 * 24 * 3600;
-    let (recent, old): (Vec<_>, Vec<_>) = messages
-        .into_iter()
-        .filter(|message| !message.pinned)
-        .partition(|message| message.timestamp.unix_timestamp() > cutoff);
-    let mut count = 0usize;
-    let recent_ids = recent.iter().map(|m| m.id).collect::<Vec<_>>();
-    if recent_ids.len() >= 2 {
-        channel
-            .delete_messages(ctx.serenity_context(), &recent_ids)
+    if list.is_empty() {
+        ctx.say(format!("**{}** has no warnings.", user.name))
             .await?;
-        count += recent_ids.len();
     } else {
-        for message in &recent {
-            if message.delete(ctx.serenity_context()).await.is_ok() {
-                count += 1;
+        let lines: Vec<String> = list
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{}. {w}", i + 1))
+            .collect();
+        ctx.say(format!(
+            "Warnings for **{}**:\n{}",
+            user.name,
+            lines.join("\n")
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+#[doc = "Quarantine a member with the configured jail role"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MODERATE_MEMBERS"
+)]
+pub async fn jail(
+    ctx: Context<'_>,
+    #[description = "Member to quarantine"] user: User,
+    #[description = "Duration in minutes"] minutes: Option<i64>,
+    #[description = "Reason"] reason: Option<String>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let guild_str = guild_id.to_string();
+    let state = &ctx.data().state;
+    let settings = state.get_or_init_guild_settings(&guild_str).await;
+
+    let Some(role_id) = settings
+        .jail_role_id
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        ctx.say("Configure a jail role first with `/setup` or `/config`.")
+            .await?;
+        return Ok(());
+    };
+
+    let duration_mins = minutes.unwrap_or(settings.jail_duration_minutes).max(1);
+    let until = Utc::now() + Duration::minutes(duration_mins);
+
+    ctx.http()
+        .add_member_role(guild_id, user.id, RoleId::new(role_id), Some("Vivian jail"))
+        .await?;
+
+    {
+        let mut guard = state.db.write().await;
+        let guild = guard.guilds.entry(guild_str.clone()).or_default();
+        let member = guild
+            .members
+            .entry(user.id.to_string())
+            .or_insert_with(|| MemberRecord {
+                id: user.id.to_string(),
+                display_name: user.name.clone(),
+                ..Default::default()
+            });
+        member.jailed_until = Some(until);
+    }
+
+    let note = reason.unwrap_or_else(|| format!("{duration_mins}m quarantine"));
+    state
+        .push_audit_log(&guild_str, "jail", &ctx.author().name, &user.name, &note)
+        .await;
+    ctx.say(format!(
+        "Placed **{}** in quarantine for **{duration_mins}m**.",
+        user.name
+    ))
+    .await?;
+    Ok(())
+}
+
+#[doc = "Release a member from quarantine early"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MODERATE_MEMBERS"
+)]
+pub async fn unjail(
+    ctx: Context<'_>,
+    #[description = "Member to release"] user: User,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let guild_str = guild_id.to_string();
+    let state = &ctx.data().state;
+    let settings = state.get_or_init_guild_settings(&guild_str).await;
+
+    if let Some(role_id) = settings
+        .jail_role_id
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        ctx.http()
+            .remove_member_role(guild_id, user.id, RoleId::new(role_id), Some("Vivian unjail"))
+            .await?;
+    }
+
+    {
+        let mut guard = state.db.write().await;
+        if let Some(guild) = guard.guilds.get_mut(&guild_str) {
+            if let Some(member) = guild.members.get_mut(&user.id.to_string()) {
+                member.jailed_until = None;
             }
         }
     }
-    // Messages older than ~14 days cannot be bulk deleted; remove a few one by one.
-    for message in old.iter().take(10) {
-        if message.delete(ctx.serenity_context()).await.is_ok() {
-            count += 1;
-        }
-    }
-    let guild = guild(ctx)?;
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "clear",
-            None,
-            Some(channel.get()),
-            &format!("deleted {count} messages"),
+
+    state
+        .push_audit_log(
+            &guild_str,
+            "unjail",
+            &ctx.author().name,
+            &user.name,
+            "Released from quarantine",
         )
+        .await;
+    ctx.say(format!("Released **{}** from quarantine.", user.name))
         .await?;
-    crate::ui::say(ctx, format!("Удалено сообщений: **{count}**.")).await?;
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "MANAGE_CHANNELS")]
-pub async fn slowmode(
+#[doc = "Timeout a member using native Discord communication restrictions"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MODERATE_MEMBERS"
+)]
+pub async fn mute(
     ctx: Context<'_>,
-    #[description = "Интервал в секундах, 0 отключает (до 21600)"] seconds: u16,
-) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MANAGE_CHANNELS).await? {
-        return Ok(());
-    }
-    if !require_bot_permission(ctx, serenity::Permissions::MANAGE_CHANNELS).await? {
-        return Ok(());
-    }
-    anyhow::ensure!(seconds <= 21600, "Максимум 21600 секунд.");
-    let channel = ctx.channel_id();
-    channel
-        .edit(
-            ctx.serenity_context(),
-            serenity::EditChannel::new().rate_limit_per_user(seconds),
-        )
+    #[description = "Member to timeout"] user: User,
+    #[description = "Duration in minutes"] minutes: i64,
+    #[description = "Reason"] reason: Option<String>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let mins = minutes.clamp(1, 40_320);
+    let until_ts = (Utc::now() + Duration::minutes(mins)).timestamp();
+    let discord_ts = Timestamp::from_unix_timestamp(until_ts)?;
+    let mut member = guild_id.member(ctx.http(), user.id).await?;
+    member
+        .disable_communication_until_datetime(ctx.http(), discord_ts)
         .await?;
-    let guild = guild(ctx)?;
+    let note = reason.unwrap_or_else(|| format!("{mins}m timeout"));
     ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            "slowmode",
-            None,
-            Some(channel.get()),
-            &format!("{seconds}s"),
+        .state
+        .push_audit_log(
+            &guild_id.to_string(),
+            "mute",
+            &ctx.author().name,
+            &user.name,
+            &note,
         )
+        .await;
+    ctx.say(format!("Timed out **{}** for **{mins}m**.", user.name))
         .await?;
-    crate::ui::say(
-        ctx,
-        if seconds == 0 {
-            "Медленный режим отключён.".to_owned()
-        } else {
-            format!("Медленный режим: {seconds} сек.")
-        },
-    )
-    .await?;
     Ok(())
 }
 
-async fn set_channel_lock(ctx: Context<'_>, lock: bool) -> Result<()> {
-    if !require_permission(ctx, serenity::Permissions::MANAGE_ROLES).await? {
-        return Ok(());
+#[doc = "Remove an active timeout from a member"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MODERATE_MEMBERS"
+)]
+pub async fn unmute(
+    ctx: Context<'_>,
+    #[description = "Member to unmute"] user: User,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let mut member = guild_id.member(ctx.http(), user.id).await?;
+    member.enable_communication(ctx.http()).await?;
+    ctx.data()
+        .state
+        .push_audit_log(
+            &guild_id.to_string(),
+            "unmute",
+            &ctx.author().name,
+            &user.name,
+            "Timeout cleared",
+        )
+        .await;
+    ctx.say(format!("Removed timeout from **{}**.", user.name))
+        .await?;
+    Ok(())
+}
+
+#[doc = "Kick a member from the server"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "KICK_MEMBERS"
+)]
+pub async fn kick(
+    ctx: Context<'_>,
+    #[description = "Member to kick"] user: User,
+    #[description = "Reason"] reason: Option<String>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let note = reason.unwrap_or_else(|| "Kicked by moderator".to_string());
+    guild_id
+        .kick_with_reason(ctx.http(), user.id, &note)
+        .await?;
+    ctx.data()
+        .state
+        .push_audit_log(
+            &guild_id.to_string(),
+            "kick",
+            &ctx.author().name,
+            &user.name,
+            &note,
+        )
+        .await;
+    ctx.say(format!("Kicked **{}**.", user.name)).await?;
+    Ok(())
+}
+
+#[doc = "Ban a member from the server"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "BAN_MEMBERS"
+)]
+pub async fn ban(
+    ctx: Context<'_>,
+    #[description = "Member to ban"] user: User,
+    #[description = "Reason"] reason: Option<String>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let note = reason.unwrap_or_else(|| "Banned by moderator".to_string());
+    guild_id
+        .ban_with_reason(ctx.http(), user.id, 1, &note)
+        .await?;
+    ctx.data()
+        .state
+        .push_audit_log(
+            &guild_id.to_string(),
+            "ban",
+            &ctx.author().name,
+            &user.name,
+            &note,
+        )
+        .await;
+    ctx.say(format!("Banned **{}**.", user.name)).await?;
+    Ok(())
+}
+
+#[doc = "Purge up to 100 recent messages in the current channel"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MANAGE_MESSAGES"
+)]
+pub async fn purge(
+    ctx: Context<'_>,
+    #[description = "Number of messages (1-100)"] count: u8,
+) -> Result<(), Error> {
+    let amount = count.clamp(1, 100);
+    let messages = ctx
+        .channel_id()
+        .messages(
+            ctx.http(),
+            poise::serenity_prelude::GetMessages::new().limit(amount),
+        )
+        .await?;
+    let ids: Vec<_> = messages.into_iter().map(|m| m.id).collect();
+    let deleted = ids.len();
+    if ids.len() == 1 {
+        ctx.channel_id().delete_message(ctx.http(), ids[0]).await?;
+    } else if !ids.is_empty() {
+        ctx.channel_id().delete_messages(ctx.http(), ids).await?;
     }
-    if !require_bot_permission(ctx, serenity::Permissions::MANAGE_ROLES).await? {
-        return Ok(());
-    }
-    let guild = guild(ctx)?;
-    let channel = ctx.channel_id();
-    let role = guild.everyone_role();
-    let kind = serenity::PermissionOverwriteType::Role(role);
-    let blocked = serenity::Permissions::SEND_MESSAGES
-        | serenity::Permissions::SEND_MESSAGES_IN_THREADS;
-    // Keep every other bit of the existing @everyone overwrite (for example the
-    // VIEW_CHANNEL deny of a staff channel) and only toggle sending messages.
-    let (mut allow, mut deny) = ctx
-        .guild_channel()
-        .await
-        .and_then(|c| {
-            c.permission_overwrites
-                .iter()
-                .find(|o| o.kind == kind)
-                .map(|o| (o.allow, o.deny))
-        })
-        .unwrap_or((
-            serenity::Permissions::empty(),
-            serenity::Permissions::empty(),
-        ));
-    if lock {
-        deny |= blocked;
-        allow &= !blocked;
-    } else {
-        deny &= !blocked;
-    }
-    if allow.is_empty() && deny.is_empty() {
-        channel
-            .delete_permission(ctx.serenity_context(), kind)
-            .await?;
-    } else {
-        channel
-            .create_permission(
-                ctx.serenity_context(),
-                serenity::PermissionOverwrite { allow, deny, kind },
+    if let Some(gid) = ctx.guild_id() {
+        ctx.data()
+            .state
+            .push_audit_log(
+                &gid.to_string(),
+                "purge",
+                &ctx.author().name,
+                &format!("#{}", ctx.channel_id()),
+                &format!("Deleted {deleted} messages"),
             )
-            .await?;
+            .await;
     }
-    let action = if lock { "lock" } else { "unlock" };
-    ctx.data()
-        .store
-        .log_moderation_action(
-            guild.get(),
-            ctx.author().id.get(),
-            action,
-            None,
-            Some(channel.get()),
-            "",
-        )
-        .await?;
-    crate::ui::say(
-        ctx,
-        if lock {
-            "Канал закрыт для @everyone."
-        } else {
-            "Канал снова открыт для отправки сообщений."
-        },
-    )
-    .await?;
+    ctx.say(format!("Deleted **{deleted}** messages.")).await?;
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "MANAGE_ROLES")]
-pub async fn lock(ctx: Context<'_>) -> Result<()> {
-    set_channel_lock(ctx, true).await
+#[doc = "Lock the current channel so @everyone cannot send messages"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MANAGE_CHANNELS"
+)]
+pub async fn lockdown(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let everyone = RoleId::new(guild_id.get());
+    let overwrite = PermissionOverwrite {
+        allow: Permissions::empty(),
+        deny: Permissions::SEND_MESSAGES,
+        kind: PermissionOverwriteType::Role(everyone),
+    };
+    ctx.channel_id()
+        .create_permission(ctx.http(), overwrite)
+        .await?;
+    ctx.data()
+        .state
+        .push_audit_log(
+            &guild_id.to_string(),
+            "lockdown",
+            &ctx.author().name,
+            &format!("#{}", ctx.channel_id()),
+            "Channel locked by moderator",
+        )
+        .await;
+    ctx.say("Channel locked down.").await?;
+    Ok(())
 }
 
-#[poise::command(slash_command, prefix_command, guild_only, default_member_permissions = "MANAGE_ROLES")]
-pub async fn unlock(ctx: Context<'_>) -> Result<()> {
-    set_channel_lock(ctx, false).await
+#[doc = "Unlock the current channel for @everyone"]
+#[poise::command(
+    slash_command,
+    prefix_command,
+    guild_only,
+    required_permissions = "MANAGE_CHANNELS"
+)]
+pub async fn unlock(ctx: Context<'_>) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().unwrap();
+    let everyone = RoleId::new(guild_id.get());
+    ctx.channel_id()
+        .delete_permission(ctx.http(), PermissionOverwriteType::Role(everyone))
+        .await?;
+    ctx.data()
+        .state
+        .push_audit_log(
+            &guild_id.to_string(),
+            "unlock",
+            &ctx.author().name,
+            &format!("#{}", ctx.channel_id()),
+            "Channel unlocked by moderator",
+        )
+        .await;
+    ctx.say("Channel unlocked.").await?;
+    Ok(())
 }

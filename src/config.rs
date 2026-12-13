@@ -1,67 +1,68 @@
-use anyhow::{Context as _, Result};
-use std::{env, path::PathBuf};
+use anyhow::{Context, Result};
+use std::env;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
-pub struct Config {
+pub struct AppConfig {
     pub discord_token: String,
-    pub discord_guild_id: Option<u64>,
-    pub lavalink_address: String,
-    pub lavalink_password: String,
-    pub lavalink_tls: bool,
-    pub database_url: String,
-    pub ai_history_turns: i64,
-    pub ai_reply_language: String,
+    pub enable_web: bool,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+    pub public_site_url: String,
+    pub web_bind_addr: String,
+    pub session_secret: Vec<u8>,
+    pub frontend_dist_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub ytdlp_bin: String,
+    pub gemini_api_key: Option<String>,
 }
 
-impl Config {
+impl AppConfig {
     pub fn from_env() -> Result<Self> {
-        dotenvy::dotenv().ok();
-        let discord_token = env::var("DISCORD_TOKEN").context("DISCORD_TOKEN is required")?;
-        let discord_guild_id = env::var("DISCORD_GUILD_ID")
+        let discord_token =
+            env::var("DISCORD_TOKEN").context("DISCORD_TOKEN environment variable is required")?;
+        let enable_web = matches!(
+            env::var("ENABLE_WEB").unwrap_or_else(|_| "false".to_string()).to_lowercase().as_str(),
+            "1" | "true" | "yes"
+        );
+        let client_id = env::var("DISCORD_CLIENT_ID").unwrap_or_default();
+        let client_secret = env::var("DISCORD_CLIENT_SECRET").unwrap_or_default();
+        let redirect_uri = env::var("DISCORD_REDIRECT_URI")
+            .unwrap_or_else(|_| "http://localhost:3000/auth/callback".to_string());
+        let public_site_url =
+            env::var("PUBLIC_SITE_URL").unwrap_or_else(|_| "https://vivian.lat".to_string());
+        let web_bind_addr =
+            env::var("WEB_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
+
+        let secret_str = env::var("SESSION_SECRET").unwrap_or_else(|_| {
+            uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string()
+        });
+
+        let frontend_dist_dir = PathBuf::from(
+            env::var("FRONTEND_DIST_DIR").unwrap_or_else(|_| "../dist".to_string()),
+        );
+        let data_dir =
+            PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
+        let ytdlp_bin = env::var("YTDLP_BIN").unwrap_or_else(|_| "yt-dlp".to_string());
+        let gemini_api_key = env::var("GEMINI_API_KEY")
             .ok()
-            .and_then(|value| value.trim().parse().ok());
-        let mut database_url =
-            env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://data/vivian.db".into());
-        if let Some(database_path) = database_url
-            .strip_prefix("sqlite://")
-            .map(PathBuf::from)
-        {
-            if let Some(parent) = database_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    if let Err(error) = std::fs::create_dir_all(parent) {
-                        if env::var_os("RENDER").is_some()
-                            && error.kind() == std::io::ErrorKind::PermissionDenied
-                        {
-                            let fallback = "sqlite:///tmp/vivian.db";
-                            tracing::warn!(
-                                configured_database_url = %database_url,
-                                fallback = %fallback,
-                                "SQLite directory is not writable on Render; using temporary database"
-                            );
-                            database_url = fallback.into();
-                        } else {
-                            return Err(error).context("could not create database directory");
-                        }
-                    }
-                }
-            }
-        }
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             discord_token,
-            discord_guild_id,
-            lavalink_address: env::var("LAVALINK_ADDRESS")
-                .unwrap_or_else(|_| "127.0.0.1:2333".into()),
-            lavalink_password: env::var("LAVALINK_PASSWORD")
-                .unwrap_or_else(|_| "change-this-password".into()),
-            lavalink_tls: env::var("LAVALINK_TLS")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
-            database_url,
-            ai_history_turns: env::var("AI_HISTORY_TURNS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(12)
-                .clamp(0, 40),
-            ai_reply_language: env::var("AI_REPLY_LANGUAGE").unwrap_or_else(|_| "ru".into()),
+            enable_web,
+            client_id,
+            client_secret,
+            redirect_uri,
+            public_site_url,
+            web_bind_addr,
+            session_secret: secret_str.into_bytes(),
+            frontend_dist_dir,
+            data_dir,
+            ytdlp_bin,
+            gemini_api_key,
         })
     }
 }
