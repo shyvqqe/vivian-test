@@ -11,12 +11,16 @@ pub struct AppConfig {
     pub redirect_uri: String,
     pub public_site_url: String,
     pub web_bind_addr: String,
+    pub local_http_port: u16,
     pub session_secret: Vec<u8>,
     pub frontend_dist_dir: PathBuf,
     pub data_dir: PathBuf,
     pub nodelink_url: String,
     pub nodelink_password: String,
     pub gemini_api_key: Option<String>,
+    pub fish_audio_api_key: Option<String>,
+    pub fish_audio_voice_id: Option<String>,
+    pub fish_audio_model: Option<String>,
 }
 
 impl AppConfig {
@@ -34,6 +38,7 @@ impl AppConfig {
         let public_site_url =
             env::var("PUBLIC_SITE_URL").unwrap_or_else(|_| "https://vivian.lat".to_string());
         let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+        let local_http_port = port.parse::<u16>().unwrap_or(8080);
         let web_bind_addr =
             env::var("WEB_BIND_ADDR").unwrap_or_else(|_| format!("0.0.0.0:{port}"));
 
@@ -56,6 +61,18 @@ impl AppConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let fish_audio_api_key = env::var("FISH_AUDIO_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let fish_audio_voice_id = env::var("FISH_AUDIO_VOICE_ID")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let fish_audio_model = env::var("FISH_AUDIO_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
 
         Ok(Self {
             discord_token,
@@ -65,12 +82,16 @@ impl AppConfig {
             redirect_uri,
             public_site_url,
             web_bind_addr,
+            local_http_port,
             session_secret: secret_str.into_bytes(),
             frontend_dist_dir,
             data_dir,
             nodelink_url,
             nodelink_password,
             gemini_api_key,
+            fish_audio_api_key,
+            fish_audio_voice_id,
+            fish_audio_model,
         })
     }
 }

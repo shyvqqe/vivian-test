@@ -1,6 +1,9 @@
 use crate::commands::{Context, Error};
 use crate::models::{LoopMode, MusicState};
-use crate::music::{ensure_voice_connection, resolve_track_metadata, start_playback};
+use crate::music::{
+    ensure_voice_connection, load_tts_track, resolve_track_metadata, start_playback,
+    synthesize_fish_audio_tts,
+};
 use poise::serenity_prelude::CreateEmbed;
 use rand::seq::SliceRandom;
 
@@ -80,6 +83,129 @@ pub async fn play(
             track.artist,
             format_duration(track.duration_seconds),
             track.source_platform
+        ))
+        .color(EMBED_ACCENT);
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    Ok(())
+}
+
+#[doc = "Speak text in your voice channel using Fish Audio TTS"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn voice(
+    ctx: Context<'_>,
+    #[description = "Text to speak aloud"] text: String,
+    #[description = "Optional Fish Audio voice/reference ID"] voice_id: Option<String>,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    let guild_id = ctx.guild_id().ok_or_else(|| anyhow::anyhow!("Guild only"))?;
+    let voice_channel_id = ctx
+        .guild()
+        .and_then(|g| g.voice_states.get(&ctx.author().id).and_then(|vs| vs.channel_id))
+        .ok_or_else(|| anyhow::anyhow!("Join a voice channel first."))?;
+
+    let state = &ctx.data().state;
+    let config = &ctx.data().config;
+    let settings = state.get_or_init_guild_settings(&guild_id.to_string()).await;
+    if !settings.music_queue_enabled {
+        ctx.say("Music & voice queue is disabled on this server.").await?;
+        return Ok(());
+    }
+
+    let Some(api_key) = config.fish_audio_api_key.as_deref() else {
+        ctx.say("FISH_AUDIO_API_KEY is not configured on the bot host.")
+            .await?;
+        return Ok(());
+    };
+
+    let selected_voice = voice_id
+        .as_deref()
+        .or(config.fish_audio_voice_id.as_deref());
+    let selected_model = config.fish_audio_model.as_deref();
+
+    let (_, audio_bytes) = tokio::try_join!(
+        ensure_voice_connection(state, guild_id, voice_channel_id),
+        synthesize_fish_audio_tts(
+            &state.http_client,
+            api_key,
+            &text,
+            selected_voice,
+            selected_model,
+        )
+    )?;
+
+    let clip_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut clips = state.tts_clips.write().await;
+        if clips.len() >= 24 {
+            if let Some(oldest_key) = clips.keys().next().cloned() {
+                clips.remove(&oldest_key);
+            }
+        }
+        clips.insert(clip_id.clone(), audio_bytes.clone());
+    }
+
+    let clean_text = text.trim();
+    let preview: String = clean_text.chars().take(72).collect();
+    let title = if clean_text.chars().count() > 72 {
+        format!("TTS: {preview}...")
+    } else {
+        format!("TTS: {preview}")
+    };
+
+    let track = load_tts_track(
+        &state.nodelink,
+        config.local_http_port,
+        &clip_id,
+        &audio_bytes,
+        &title,
+        &ctx.author().name,
+    )
+    .await?;
+
+    let channel_name = ctx
+        .guild()
+        .and_then(|g| g.channels.get(&voice_channel_id).map(|c| c.name.clone()))
+        .unwrap_or_else(|| format!("Voice {voice_channel_id}"));
+
+    let started_now = {
+        let mut map = state.music.write().await;
+        let entry = map
+            .entry(guild_id.to_string())
+            .or_insert_with(|| MusicState::empty(guild_id.to_string()));
+        entry.voice_channel_name = Some(channel_name);
+        if entry.current.is_none() {
+            entry.current = Some(track.clone());
+            entry.is_playing = true;
+            entry.is_paused = false;
+            true
+        } else {
+            entry.queue.push(track.clone());
+            false
+        }
+    };
+
+    if started_now {
+        if let Err(err) = start_playback(state, guild_id, &track).await {
+            let mut map = state.music.write().await;
+            if let Some(entry) = map.get_mut(&guild_id.to_string()) {
+                entry.current = None;
+                entry.is_playing = false;
+                entry.is_paused = false;
+            }
+            ctx.say(format!("Failed to start voice playback: {err}")).await?;
+            return Ok(());
+        }
+    }
+
+    let embed = CreateEmbed::new()
+        .title(if started_now {
+            "Speaking in voice"
+        } else {
+            "Added voice clip to queue"
+        })
+        .description(format!(
+            "{}\nSource: Fish Audio TTS",
+            preview
         ))
         .color(EMBED_ACCENT);
     ctx.send(poise::CreateReply::default().embed(embed)).await?;

@@ -5,9 +5,10 @@ use crate::models::{
 };
 use crate::music::{detect_platform, resolve_track_metadata, start_playback};
 use crate::store::BotState;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Json, Redirect};
+use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::Utc;
@@ -162,6 +163,29 @@ fn validate_csrf(headers: &HeaderMap, session: &SessionCookiePayload) -> bool {
 
 async fn api_health() -> impl IntoResponse {
     Json(json!({ "ok": true, "runtime": "rust" }))
+}
+
+pub async fn serve_tts_clip(bot: &BotState, raw_id: &str) -> Response {
+    let clip_id = raw_id.trim_end_matches(".mp3");
+    let bytes = bot.tts_clips.read().await.get(clip_id).cloned();
+    match bytes {
+        Some(data) => {
+            let mut resp = Response::new(Body::from(data));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("audio/mpeg"),
+            );
+            resp
+        }
+        None => (StatusCode::NOT_FOUND, "TTS clip not found").into_response(),
+    }
+}
+
+async fn api_tts_clip(
+    State(state): State<WebState>,
+    Path(clip_id): Path<String>,
+) -> impl IntoResponse {
+    serve_tts_clip(&state.bot, &clip_id).await
 }
 
 async fn api_session(State(state): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
@@ -1122,6 +1146,7 @@ pub fn build_router(state: WebState) -> Router {
 
     Router::new()
         .route("/api/health", get(api_health))
+        .route("/tts/:id", get(api_tts_clip))
         .route("/api/session", get(api_session))
         .route("/auth/login", get(auth_login_get))
         .route("/auth/callback", get(auth_callback))

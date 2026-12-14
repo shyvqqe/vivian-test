@@ -22,6 +22,7 @@ pub struct BotState {
     pub serenity_http: Arc<RwLock<Option<Arc<Http>>>>,
     pub serenity_cache: Arc<RwLock<Option<Arc<Cache>>>>,
     pub nodelink: Arc<NodeLinkManager>,
+    pub tts_clips: Arc<RwLock<HashMap<String, Vec<u8>>>>,
 }
 
 impl BotState {
@@ -45,6 +46,7 @@ impl BotState {
             serenity_http: Arc::new(RwLock::new(None)),
             serenity_cache: Arc::new(RwLock::new(None)),
             nodelink,
+            tts_clips: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 

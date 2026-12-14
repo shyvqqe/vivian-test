@@ -73,14 +73,19 @@ function wrapXrayOutbounds(outbounds) {
 
 function buildXrayConfig(rawInput) {
   let proxyUri = rawInput.trim()
-  if (
-    !proxyUri.startsWith('{') &&
-    !proxyUri.includes('://')
-  ) {
+  if (!proxyUri.startsWith('{') && !proxyUri.includes('://')) {
     try {
       const decoded = Buffer.from(proxyUri, 'base64').toString('utf8').trim()
-      if (decoded.startsWith('{') || decoded.includes('://')) {
+      if (decoded.startsWith('{')) {
         proxyUri = decoded
+      } else {
+        const line = decoded
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .find((s) => s.includes('://') || s.startsWith('{'))
+        if (line) {
+          proxyUri = line
+        }
       }
     } catch {}
   }
@@ -169,7 +174,7 @@ function waitForPort(port, host, timeoutMs) {
   })
 }
 
-const children = []
+const children = new Set()
 let shuttingDown = false
 
 function shutdown(code) {
@@ -186,6 +191,43 @@ function shutdown(code) {
 process.on('SIGTERM', () => shutdown(0))
 process.on('SIGINT', () => shutdown(0))
 
+fs.mkdirSync('/tmp/vivian_tts', { recursive: true })
+
+if (
+  !fs.existsSync('/opt/nodelink/config.ts') &&
+  fs.existsSync('/opt/nodelink/config.default.ts')
+) {
+  fs.copyFileSync('/opt/nodelink/config.default.ts', '/opt/nodelink/config.ts')
+}
+if (
+  !fs.existsSync('/opt/nodelink/config.js') &&
+  fs.existsSync('/opt/nodelink/config.default.js')
+) {
+  fs.copyFileSync('/opt/nodelink/config.default.js', '/opt/nodelink/config.js')
+}
+
+const botProc = spawn('/usr/local/bin/vivian-bot', [], {
+  env: {
+    ...process.env,
+    NODELINK_URL: process.env.NODELINK_URL || `http://127.0.0.1:${nodelinkPort}`,
+    NODELINK_PASSWORD: nodelinkPassword
+  },
+  stdio: 'inherit'
+})
+children.add(botProc)
+
+botProc.on('error', (err) => {
+  console.error('[vivian-launcher] Failed to start vivian-bot:', err)
+  shutdown(1)
+})
+
+botProc.on('exit', (code) => {
+  if (!shuttingDown) {
+    console.error(`[vivian-launcher] vivian-bot exited with code ${code}`)
+    shutdown(code ?? 1)
+  }
+})
+
 const nodelinkEnv = {
   ...process.env,
   NODELINK_SERVER_HOST: '127.0.0.1',
@@ -198,7 +240,10 @@ const nodelinkEnv = {
   NODELINK_SOURCES_YOUTUBE_ENABLED: 'true',
   NODELINK_SOURCES_SOUNDCLOUD_ENABLED: 'true',
   NODELINK_SOURCES_SPOTIFY_ENABLED: 'true',
-  NODELINK_SOURCES_YANDEXMUSIC_ENABLED: 'true'
+  NODELINK_SOURCES_YANDEXMUSIC_ENABLED: 'true',
+  NODELINK_SOURCES_HTTP_ENABLED: 'true',
+  NODELINK_SOURCES_LOCAL_ENABLED: 'true',
+  NODELINK_SOURCES_LOCAL_BASEPATH: '/tmp/vivian_tts'
 }
 
 const vpnProxyUri = (process.env.VPN_PROXY_URI || '').trim()
@@ -223,60 +268,73 @@ if (vpnProxyUri) {
         const xrayProc = spawn('/usr/local/bin/xray', ['run', '-c', '/tmp/xray.json'], {
           stdio: 'inherit'
         })
-        children.push(xrayProc)
-        await waitForPort(10808, '127.0.0.1', 5000)
-        if (!nodelinkEnv.NODELINK_SOURCES_YOUTUBE_PROXIES) {
-          nodelinkEnv.NODELINK_SOURCES_YOUTUBE_PROXIES = JSON.stringify([
-            { url: 'http://127.0.0.1:10808' }
-          ])
+        children.add(xrayProc)
+        xrayProc.on('error', (err) => {
+          console.error('[vivian-launcher] Xray error:', err)
+        })
+        xrayProc.on('exit', (code) => {
+          children.delete(xrayProc)
+          if (!shuttingDown) {
+            console.error(`[vivian-launcher] Xray exited with code ${code}`)
+          }
+        })
+        try {
+          await waitForPort(10808, '127.0.0.1', 3500)
+          if (!nodelinkEnv.NODELINK_SOURCES_YOUTUBE_PROXIES) {
+            nodelinkEnv.NODELINK_SOURCES_YOUTUBE_PROXIES = JSON.stringify([
+              { url: 'http://127.0.0.1:10808' }
+            ])
+          }
+          console.log('[vivian-launcher] Xray YouTube proxy bridge ready on 127.0.0.1:10808')
+        } catch (err) {
+          console.error('[vivian-launcher] Xray proxy wait timed out:', err.message)
         }
-        console.log('[vivian-launcher] Xray YouTube proxy bridge ready on 127.0.0.1:10808')
       }
     } catch (err) {
-      console.error('[vivian-launcher] Failed to start Xray proxy:', err)
+      console.error('[vivian-launcher] Failed to parse/start Xray proxy:', err)
     }
   }
 }
 
-const nodelinkProc = spawn(
-  '/usr/local/bin/node',
-  ['--dns-result-order=ipv4first', '--experimental-strip-types', 'src/index.ts'],
-  {
-    cwd: '/opt/nodelink',
-    env: nodelinkEnv,
-    stdio: 'inherit'
-  }
-)
-children.push(nodelinkProc)
+const nodelinkEntry = fs.existsSync('/opt/nodelink/src/index.ts')
+  ? 'src/index.ts'
+  : 'src/index.js'
 
-nodelinkProc.on('exit', (code) => {
-  if (!shuttingDown) {
-    console.error(`[vivian-launcher] NodeLink exited with code ${code}`)
-    shutdown(code ?? 1)
-  }
-})
+let nodelinkRestarts = 0
+function startNodeLink() {
+  if (shuttingDown) return
+  const proc = spawn(
+    '/usr/local/bin/node',
+    ['--dns-result-order=ipv4first', '--experimental-strip-types', nodelinkEntry],
+    {
+      cwd: '/opt/nodelink',
+      env: nodelinkEnv,
+      stdio: 'inherit'
+    }
+  )
+  children.add(proc)
 
-try {
-  await waitForPort(nodelinkPort, '127.0.0.1', 20000)
-  console.log(`[vivian-launcher] NodeLink listening on 127.0.0.1:${nodelinkPort}`)
-} catch (err) {
-  console.error('[vivian-launcher]', err)
-  shutdown(1)
+  proc.on('error', (err) => {
+    console.error('[vivian-launcher] Failed to spawn NodeLink:', err)
+  })
+
+  proc.on('exit', (code) => {
+    children.delete(proc)
+    if (shuttingDown) return
+    nodelinkRestarts += 1
+    console.error(`[vivian-launcher] NodeLink exited with code ${code} (attempt ${nodelinkRestarts})`)
+    if (nodelinkRestarts <= 5) {
+      setTimeout(startNodeLink, 3000)
+    }
+  })
+
+  waitForPort(nodelinkPort, '127.0.0.1', 25000)
+    .then(() => {
+      console.log(`[vivian-launcher] NodeLink listening on 127.0.0.1:${nodelinkPort}`)
+    })
+    .catch((err) => {
+      console.error('[vivian-launcher] NodeLink readiness check:', err.message)
+    })
 }
 
-const botProc = spawn('/usr/local/bin/vivian-bot', [], {
-  env: {
-    ...process.env,
-    NODELINK_URL: process.env.NODELINK_URL || `http://127.0.0.1:${nodelinkPort}`,
-    NODELINK_PASSWORD: nodelinkPassword
-  },
-  stdio: 'inherit'
-})
-children.push(botProc)
-
-botProc.on('exit', (code) => {
-  if (!shuttingDown) {
-    console.error(`[vivian-launcher] vivian-bot exited with code ${code}`)
-    shutdown(code ?? 1)
-  }
-})
+startNodeLink()

@@ -345,8 +345,8 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
     let embed = CreateEmbed::new()
         .title("Vivian Bot Commands")
         .field(
-            "Music (YouTube, Spotify, Yandex, SoundCloud)",
-            "`/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/seek`, `/volume`, `/loop_mode`, `/shuffle`, `/remove`, `/clear`, `/stay_247`, `/nowplaying`, `/queue`",
+            "Music & Voice (YouTube, Spotify, Yandex, SoundCloud, TTS)",
+            "`/play`, `/voice`, `/pause`, `/resume`, `/skip`, `/stop`, `/seek`, `/volume`, `/loop_mode`, `/shuffle`, `/remove`, `/clear`, `/stay_247`, `/nowplaying`, `/queue`",
             false,
         )
         .field(

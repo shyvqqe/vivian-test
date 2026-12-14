@@ -779,6 +779,94 @@ pub async fn resolve_track_metadata(
     Err(anyhow!("Не удалось найти трек: {last_err}"))
 }
 
+pub async fn synthesize_fish_audio_tts(
+    http: &reqwest::Client,
+    api_key: &str,
+    text: &str,
+    voice_id: Option<&str>,
+    model: Option<&str>,
+) -> Result<Vec<u8>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Введите текст для озвучки."));
+    }
+    if trimmed.chars().count() > 800 {
+        return Err(anyhow!("Текст слишком длинный (максимум 800 символов)."));
+    }
+
+    let mut body = serde_json::Map::new();
+    body.insert("text".to_string(), json!(trimmed));
+    body.insert("format".to_string(), json!("mp3"));
+    if let Some(ref_id) = voice_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("reference_id".to_string(), json!(ref_id));
+    }
+
+    let selected_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("s3-pro");
+
+    let resp = http
+        .post("https://api.fish.audio/v1/tts")
+        .bearer_auth(api_key)
+        .header("model", selected_model)
+        .json(&Value::Object(body))
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Fish Audio API error ({status}): {err_text}"));
+    }
+
+    let bytes = resp.bytes().await?;
+    if bytes.is_empty() {
+        return Err(anyhow!("Fish Audio returned an empty audio stream"));
+    }
+    Ok(bytes.to_vec())
+}
+
+pub async fn load_tts_track(
+    nodelink: &NodeLinkManager,
+    local_http_port: u16,
+    clip_id: &str,
+    audio_bytes: &[u8],
+    title: &str,
+    requested_by: &str,
+) -> Result<MusicTrack> {
+    let http_url = format!("http://127.0.0.1:{local_http_port}/tts/{clip_id}.mp3");
+    if let Ok(resp) = nodelink.load_tracks(&http_url).await {
+        if let Ok(mut track) = extract_first_track(resp, title, "Fish Audio TTS", requested_by) {
+            track.title = title.to_string();
+            track.artist = "Fish Audio".to_string();
+            track.source_platform = "Fish Audio TTS".to_string();
+            return Ok(track);
+        }
+    }
+
+    let tts_dir = std::path::Path::new("/tmp/vivian_tts");
+    let _ = tokio::fs::create_dir_all(tts_dir).await;
+    let file_path = tts_dir.join(format!("{clip_id}.mp3"));
+    tokio::fs::write(&file_path, audio_bytes).await?;
+
+    let local_id = format!("local:{clip_id}.mp3");
+    let resp = match nodelink.load_tracks(&local_id).await {
+        Ok(r) => r,
+        Err(_) => {
+            let abs_str = file_path.to_string_lossy().to_string();
+            nodelink.load_tracks(&abs_str).await?
+        }
+    };
+
+    let mut track = extract_first_track(resp, title, "Fish Audio TTS", requested_by)
+        .map_err(|err| anyhow!("Не удалось загрузить озвучку через NodeLink: {err}"))?;
+    track.title = title.to_string();
+    track.artist = "Fish Audio".to_string();
+    track.source_platform = "Fish Audio TTS".to_string();
+    Ok(track)
+}
+
 pub async fn ensure_voice_connection(
     state: &BotState,
     guild_id: GuildId,

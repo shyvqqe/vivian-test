@@ -46,11 +46,22 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     } else {
+        let health_state = state.clone();
         tracing::info!("Vivian health endpoint listening on {}", config.web_bind_addr);
         tokio::spawn(async move {
             let health_router = axum::Router::new()
                 .route("/", axum::routing::get(|| async { "ok" }))
-                .route("/healthz", axum::routing::get(|| async { "ok" }));
+                .route("/healthz", axum::routing::get(|| async { "ok" }))
+                .route(
+                    "/tts/:id",
+                    axum::routing::get(
+                        |axum::extract::State(bot): axum::extract::State<BotState>,
+                         axum::extract::Path(clip_id): axum::extract::Path<String>| async move {
+                            web::serve_tts_clip(&bot, &clip_id).await
+                        },
+                    ),
+                )
+                .with_state(health_state);
             if let Err(err) = axum::serve(listener, health_router).await {
                 tracing::error!("Health server stopped: {err}");
             }
@@ -69,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::admin::serverinfo(),
                 commands::admin::help(),
                 commands::music::play(),
+                commands::music::voice(),
                 commands::music::pause(),
                 commands::music::resume(),
                 commands::music::skip(),
