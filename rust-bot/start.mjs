@@ -55,7 +55,47 @@ function buildStreamSettings(q, server) {
   return streamSettings
 }
 
-function buildXrayConfig(proxyUri) {
+function wrapXrayOutbounds(outbounds) {
+  return {
+    log: { loglevel: 'warning' },
+    inbounds: [
+      { listen: '127.0.0.1', port: 10808, protocol: 'http' },
+      {
+        listen: '127.0.0.1',
+        port: 10809,
+        protocol: 'socks',
+        settings: { udp: false }
+      }
+    ],
+    outbounds
+  }
+}
+
+function buildXrayConfig(rawInput) {
+  let proxyUri = rawInput.trim()
+  if (
+    !proxyUri.startsWith('{') &&
+    !proxyUri.includes('://')
+  ) {
+    try {
+      const decoded = Buffer.from(proxyUri, 'base64').toString('utf8').trim()
+      if (decoded.startsWith('{') || decoded.includes('://')) {
+        proxyUri = decoded
+      }
+    } catch {}
+  }
+
+  if (proxyUri.startsWith('{')) {
+    const parsedJson = JSON.parse(proxyUri)
+    if (Array.isArray(parsedJson.outbounds) && parsedJson.outbounds.length > 0) {
+      return wrapXrayOutbounds(parsedJson.outbounds)
+    }
+    if (parsedJson.protocol && parsedJson.settings) {
+      return wrapXrayOutbounds([parsedJson])
+    }
+    return null
+  }
+
   const parsed = new URL(proxyUri)
   const proto = parsed.protocol.replace(':', '').toLowerCase()
   const server = parsed.hostname
@@ -104,19 +144,7 @@ function buildXrayConfig(proxyUri) {
     return null
   }
 
-  return {
-    log: { loglevel: 'warning' },
-    inbounds: [
-      { listen: '127.0.0.1', port: 10808, protocol: 'http' },
-      {
-        listen: '127.0.0.1',
-        port: 10809,
-        protocol: 'socks',
-        settings: { udp: false }
-      }
-    ],
-    outbounds: [outbound]
-  }
+  return wrapXrayOutbounds([outbound])
 }
 
 function waitForPort(port, host, timeoutMs) {
