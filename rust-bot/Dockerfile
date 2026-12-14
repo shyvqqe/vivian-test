@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     unzip \
     && git clone --depth 1 --branch v3.9.0 https://github.com/PerformanC/NodeLink.git . \
+    && node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));if(p.scripts)delete p.scripts.prepare;fs.writeFileSync('package.json',JSON.stringify(p,null,2));" \
     && npm install --omit=dev \
     && curl -sSL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/xray.zip \
     && unzip -o /tmp/xray.zip xray -d /usr/local/bin \
