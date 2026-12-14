@@ -1,35 +1,57 @@
+use crate::cards;
 use crate::commands::{Context, Error};
 use crate::models::{MemberRecord, MemberStub, WallPost};
+use crate::services;
 use chrono::Utc;
-use poise::serenity_prelude::{CreateEmbed, User};
-use serde_json::json;
+use poise::serenity_prelude::{CreateAttachment, CreateEmbed, User};
 
 const EMBED_ACCENT: u32 = 0xBFB0D0;
 
-#[doc = "View level, XP, and currency balance"]
+#[doc = "View level, XP, and currency balance with graphical profile card"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn profile(
     ctx: Context<'_>,
     #[description = "Target member"] user: Option<User>,
 ) -> Result<(), Error> {
+    ctx.defer().await?;
     let target = user.as_ref().unwrap_or_else(|| ctx.author());
     let guild_id = ctx.guild_id().unwrap().to_string();
+    let guild_name_cache = ctx.guild().map(|g| g.name.clone());
     let state = &ctx.data().state;
-    let guard = state.db.read().await;
-    let guild = guard.guilds.get(&guild_id);
-    let currency = guild
-        .map(|g| g.settings.currency_name.clone())
-        .unwrap_or_else(|| "Stardust".to_string());
-    let record = guild
-        .and_then(|g| g.members.get(&target.id.to_string()))
-        .cloned()
-        .unwrap_or_else(|| MemberRecord {
-            id: target.id.to_string(),
-            display_name: target.name.clone(),
-            level: 1,
-            xp_required: 150,
-            ..Default::default()
+    let (currency, record, rank_pos, guild_name) = {
+        let guard = state.db.read().await;
+        let guild = guard.guilds.get(&guild_id);
+        let currency = guild
+            .map(|g| g.settings.currency_name.clone())
+            .unwrap_or_else(|| "Stardust".to_string());
+        let gname = guild_name_cache
+            .or_else(|| guild.and_then(|g| g.name.clone()))
+            .unwrap_or_else(|| "Discord Server".to_string());
+        let target_id = target.id.to_string();
+        let record = guild
+            .and_then(|g| g.members.get(&target_id))
+            .cloned()
+            .unwrap_or_else(|| MemberRecord {
+                id: target_id.clone(),
+                display_name: target.name.clone(),
+                level: 1,
+                xp_required: 150,
+                ..Default::default()
+            });
+        let rank_pos = guild.and_then(|g| {
+            let mut ordered: Vec<(&String, u64)> = g
+                .members
+                .iter()
+                .map(|(id, m)| (id, m.total_xp))
+                .collect();
+            ordered.sort_by(|a, b| b.1.cmp(&a.1));
+            ordered
+                .iter()
+                .position(|(id, _)| *id == &target_id)
+                .map(|idx| idx + 1)
         });
+        (currency, record, rank_pos, gname)
+    };
 
     let status_line = [
         record.mood.as_deref().unwrap_or("").trim(),
@@ -69,11 +91,27 @@ pub async fn profile(
         desc.push_str(&format!("\nProfile: {profile_url}"));
     }
 
-    let embed = CreateEmbed::new()
+    let card_bytes = cards::render_profile_card(
+        &state.http_client,
+        &record,
+        &guild_name,
+        &currency,
+        rank_pos,
+        target.avatar_url().as_deref(),
+    )
+    .await;
+
+    let mut embed = CreateEmbed::new()
         .title(format!("{} · Profile", record.display_name))
         .description(desc)
         .color(EMBED_ACCENT);
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+
+    let mut reply = poise::CreateReply::default();
+    if let Some(bytes) = card_bytes {
+        embed = embed.image("attachment://profile.png");
+        reply = reply.attachment(CreateAttachment::bytes(bytes, "profile.png"));
+    }
+    ctx.send(reply.embed(embed)).await?;
     Ok(())
 }
 
@@ -531,32 +569,29 @@ pub async fn ask(
         return Ok(());
     };
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    );
-    let body = json!({
-        "contents": [{ "parts": [{ "text": prompt }] }]
-    });
-    let resp = ctx
-        .data()
-        .state
-        .http_client
-        .post(url)
-        .json(&body)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        ctx.say("Unable to reach AI service right now.").await?;
-        return Ok(());
+    let guild_name = ctx
+        .guild()
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| "Discord Server".to_string());
+    let scope = format!("{guild_id}:ask:{}", ctx.author().id);
+    match services::ask_vivian_ai(
+        &ctx.data().state,
+        api_key,
+        &guild_id,
+        &scope,
+        &ctx.author().id.to_string(),
+        &ctx.author().name,
+        &guild_name,
+        &prompt,
+    )
+    .await
+    {
+        Ok(answer) => {
+            ctx.say(answer).await?;
+        }
+        Err(_) => {
+            ctx.say("Unable to reach AI service right now.").await?;
+        }
     }
-    let payload: serde_json::Value = resp.json().await?;
-    let answer = payload["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .unwrap_or("No response returned.")
-        .chars()
-        .take(1900)
-        .collect::<String>();
-    ctx.say(answer).await?;
     Ok(())
 }

@@ -50,6 +50,7 @@ pub async fn setup(
     #[description = "Welcome channel"] welcome_channel: Option<GuildChannel>,
     #[description = "Moderation audit log channel"] log_channel: Option<GuildChannel>,
     #[description = "Level-up announcements channel"] level_up_channel: Option<GuildChannel>,
+    #[description = "AI Q&A channel where Vivian answers questions"] ai_channel: Option<GuildChannel>,
     #[description = "Quarantine role for /jail and anti-raid"] jail_role: Option<Role>,
     #[description = "Role automatically given to new members"] auto_role: Option<Role>,
     #[description = "Moderator/staff role exempt from automod"] staff_role: Option<Role>,
@@ -73,6 +74,11 @@ pub async fn setup(
         if let Some(ch) = &level_up_channel {
             guild.settings.level_up_channel_id = Some(ch.id.to_string());
             updated.push(format!("Level-up -> <#{}>", ch.id));
+        }
+        if let Some(ch) = &ai_channel {
+            guild.settings.ai_channel_id = Some(ch.id.to_string());
+            guild.settings.ai_assistant_enabled = true;
+            updated.push(format!("AI Q&A -> <#{}>", ch.id));
         }
         if let Some(role) = &jail_role {
             guild.settings.jail_role_id = Some(role.id.to_string());
@@ -356,7 +362,7 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
         )
         .field(
             "Community, Economy & AI",
-            "`/profile`, `/daily`, `/balance`, `/pay`, `/leaderboard`, `/set_profile`, `/wall_post`, `/friend`, `/marry`, `/divorce`, `/ask`",
+            "`/profile`, `/daily`, `/balance`, `/pay`, `/leaderboard`, `/set_profile`, `/wall_post`, `/friend`, `/marry`, `/divorce`, `/ask`, `@Vivian`",
             false,
         )
         .field(

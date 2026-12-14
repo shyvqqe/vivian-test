@@ -36,6 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     ffmpeg \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=nodelink-builder /usr/local/bin/xray /usr/local/bin/xray
 COPY --from=nodelink-builder /opt/nodelink /opt/nodelink

@@ -1,3 +1,4 @@
+mod cards;
 mod commands;
 mod config;
 mod models;
@@ -142,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
                             services::handle_member_join(ctx, &data.state, new_member).await;
                         }
                         FullEvent::Message { new_message } => {
-                            services::handle_message(ctx, &data.state, new_message).await;
+                            services::handle_message(ctx, &data.state, &data.config, new_message).await;
                         }
                         _ => {}
                     }

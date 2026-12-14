@@ -1,5 +1,5 @@
 app = "vivian-test"
-primary_region = "fra"
+primary_region = "iad"
 kill_signal = "SIGINT"
 kill_timeout = "5s"
 
@@ -12,6 +12,10 @@ kill_timeout = "5s"
   PORT = "8080"
   NODELINK_URL = "http://127.0.0.1:2333"
   RUST_LOG = "info,vivian_bot=info"
+
+[[mounts]]
+  source = "vivian_data"
+  destination = "/app/data"
 
 [[vm]]
   cpu_kind = "shared"

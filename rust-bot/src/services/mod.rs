@@ -1,8 +1,13 @@
+use crate::cards;
+use crate::config::AppConfig;
 use crate::store::BotState;
+use anyhow::{anyhow, Result};
 use chrono::{Timelike, Utc};
 use poise::serenity_prelude::{
-    self as serenity, CreateEmbed, GuildId, Member, Message, RoleId, UserId,
+    self as serenity, CreateAttachment, CreateEmbed, CreateMessage, GuildId, Member, Message,
+    RoleId, UserId,
 };
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 
 const EMBED_ACCENT: u32 = 0xBFB0D0;
@@ -16,6 +21,112 @@ fn in_quiet_hours(start: u8, end: u8, current_hour: u8) -> bool {
     } else {
         current_hour >= start || current_hour < end
     }
+}
+
+pub async fn ask_vivian_ai(
+    state: &BotState,
+    api_key: &str,
+    guild_id: &str,
+    scope_key: &str,
+    user_id: &str,
+    user_name: &str,
+    guild_name: &str,
+    prompt: &str,
+) -> Result<String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Пустой вопрос."));
+    }
+
+    let (currency, level, balance) = {
+        let guard = state.db.read().await;
+        let guild = guard.guilds.get(guild_id);
+        let currency = guild
+            .map(|g| g.settings.currency_name.clone())
+            .unwrap_or_else(|| "Stardust".to_string());
+        let (lvl, bal) = guild
+            .and_then(|g| g.members.get(user_id))
+            .map(|m| (m.level, m.balance))
+            .unwrap_or((1, 0));
+        (currency, lvl, bal)
+    };
+
+    let history_turns: Vec<(String, String)> = {
+        let guard = state.ai_history.read().await;
+        guard.get(scope_key).cloned().unwrap_or_default()
+    };
+
+    let system_text = format!(
+        "Ты Vivian — умный, дружелюбный и лаконичный ИИ-помощник Discord-сервера \"{guild_name}\". \
+         Отвечай на языке пользователя (обычно русский или английский), по делу и не длиннее 1700 символов. \
+         Собеседник: {user_name} (уровень {level}, баланс {balance} {currency}). \
+         Команды бота: /play (музыка YouTube/SoundCloud/Spotify/Яндекс), /voice (озвучка текста в войсе), \
+         /profile (графическая карточка профиля), /daily, /leaderboard, /wall_post, /ask, /help."
+    );
+
+    let mut contents: Vec<Value> = history_turns
+        .into_iter()
+        .map(|(role, text)| {
+            json!({
+                "role": role,
+                "parts": [{ "text": text }]
+            })
+        })
+        .collect();
+    contents.push(json!({
+        "role": "user",
+        "parts": [{ "text": trimmed }]
+    }));
+
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    );
+    let body = json!({
+        "systemInstruction": {
+            "parts": [{ "text": system_text }]
+        },
+        "contents": contents
+    });
+
+    let resp = state.http_client.post(url).json(&body).send().await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("AI service status {}", resp.status()));
+    }
+
+    let payload: Value = resp.json().await?;
+    let answer = payload["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(1900)
+        .collect::<String>();
+
+    if answer.is_empty() {
+        return Err(anyhow!("Пустой ответ ИИ."));
+    }
+
+    {
+        let mut guard = state.ai_history.write().await;
+        if guard.len() > 200 && !guard.contains_key(scope_key) {
+            if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            }
+        }
+        let turns = guard.entry(scope_key.to_string()).or_default();
+        turns.push(("user".to_string(), trimmed.to_string()));
+        turns.push(("model".to_string(), answer.clone()));
+        if turns.len() > 16 {
+            let drain_count = turns.len() - 16;
+            turns.drain(0..drain_count);
+        }
+    }
+
+    state
+        .record_qa_entry(guild_id, trimmed, &answer, user_name)
+        .await;
+
+    Ok(answer)
 }
 
 pub async fn handle_member_join(ctx: &serenity::Context, state: &BotState, member: &Member) {
@@ -72,21 +183,51 @@ pub async fn handle_member_join(ctx: &serenity::Context, state: &BotState, membe
             .as_deref()
             .and_then(|s| s.parse::<u64>().ok())
         {
-            let embed = CreateEmbed::new()
+            let (guild_name, member_count) = {
+                if let Some(cached) = ctx.cache.guild(member.guild_id) {
+                    (cached.name.clone(), cached.member_count.max(1))
+                } else {
+                    ("Discord Server".to_string(), 1)
+                }
+            };
+
+            let card_bytes = cards::render_welcome_card(
+                &state.http_client,
+                &member.user.name,
+                &guild_name,
+                member_count,
+                member.user.avatar_url().as_deref(),
+            )
+            .await;
+
+            let mut embed = CreateEmbed::new()
                 .title("Welcome to the community")
                 .description(format!(
                     "Glad you're here, <@{}>. Set up your profile with `/profile`.",
                     member.user.id
                 ))
                 .color(EMBED_ACCENT);
+
+            let mut msg_builder = CreateMessage::new();
+            if let Some(bytes) = card_bytes {
+                embed = embed.image("attachment://welcome.png");
+                msg_builder = msg_builder.add_file(CreateAttachment::bytes(bytes, "welcome.png"));
+            }
+            msg_builder = msg_builder.embed(embed);
+
             let _ = serenity::ChannelId::new(ch_id)
-                .send_message(&ctx.http, serenity::CreateMessage::new().embed(embed))
+                .send_message(&ctx.http, msg_builder)
                 .await;
         }
     }
 }
 
-pub async fn handle_message(ctx: &serenity::Context, state: &BotState, msg: &Message) {
+pub async fn handle_message(
+    ctx: &serenity::Context,
+    state: &BotState,
+    config: &AppConfig,
+    msg: &Message,
+) {
     if msg.author.bot {
         return;
     }
@@ -198,6 +339,55 @@ pub async fn handle_message(ctx: &serenity::Context, state: &BotState, msg: &Mes
         let _ = target_channel
             .send_message(&ctx.http, serenity::CreateMessage::new().embed(embed))
             .await;
+    }
+
+    if settings.ai_assistant_enabled && !msg.content.trim().starts_with('!') {
+        if let Some(api_key) = config.gemini_api_key.as_deref() {
+            let bot_id = ctx.cache.current_user().id;
+            let in_ai_channel = settings.ai_channel_id.as_deref()
+                == Some(msg.channel_id.to_string().as_str());
+            let is_mentioned = msg.mentions.iter().any(|u| u.id == bot_id);
+            let is_reply_to_bot = msg
+                .referenced_message
+                .as_ref()
+                .map(|r| r.author.id == bot_id)
+                .unwrap_or(false);
+
+            if in_ai_channel || is_mentioned || is_reply_to_bot {
+                let mention_a = format!("<@{bot_id}>");
+                let mention_b = format!("<@!{bot_id}>");
+                let cleaned = msg
+                    .content
+                    .replace(&mention_a, "")
+                    .replace(&mention_b, "")
+                    .trim()
+                    .to_string();
+
+                if !cleaned.is_empty() {
+                    let guild_name = ctx
+                        .cache
+                        .guild(guild_id)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| "Discord Server".to_string());
+                    let _ = msg.channel_id.broadcast_typing(&ctx.http).await;
+                    let scope = format!("{guild_id_str}:{}", msg.channel_id);
+                    if let Ok(answer) = ask_vivian_ai(
+                        state,
+                        api_key,
+                        &guild_id_str,
+                        &scope,
+                        &msg.author.id.to_string(),
+                        &msg.author.name,
+                        &guild_name,
+                        &cleaned,
+                    )
+                    .await
+                    {
+                        let _ = msg.reply(&ctx.http, answer).await;
+                    }
+                }
+            }
+        }
     }
 }
 
