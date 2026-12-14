@@ -168,12 +168,17 @@ async fn main() -> anyhow::Result<()> {
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILDS;
 
+    tracing::info!("Initializing Discord client");
     let voice_manager: Arc<dyn VoiceGatewayManager> = nodelink;
     let mut client = serenity::ClientBuilder::new(&config.discord_token, intents)
         .framework(framework)
         .voice_manager_arc(voice_manager)
         .await?;
 
-    client.start().await?;
+    tracing::info!("Connecting to Discord gateway");
+    if let Err(err) = client.start().await {
+        tracing::error!("Discord client stopped with error: {err}");
+        return Err(err.into());
+    }
     Ok(())
 }

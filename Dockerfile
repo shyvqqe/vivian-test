@@ -21,7 +21,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     && git clone --depth 1 --branch v3.9.0 https://github.com/PerformanC/NodeLink.git . \
     && node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));if(p.scripts)delete p.scripts.prepare;fs.writeFileSync('package.json',JSON.stringify(p,null,2));" \
-    && npm install --omit=dev \
+    && npm install \
+    && node --input-type=commonjs -e "require.resolve('dotenv')" \
     && if [ -f config.default.ts ] && [ ! -f config.ts ]; then cp config.default.ts config.ts; fi \
     && if [ -f config.default.js ] && [ ! -f config.js ]; then cp config.default.js config.js; fi \
     && curl -sSL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/xray.zip \
