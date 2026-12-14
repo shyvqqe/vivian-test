@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod models;
 mod music;
+mod security;
 mod services;
 mod store;
 mod web;
@@ -106,6 +107,13 @@ async fn main() -> anyhow::Result<()> {
                 commands::moderation::purge(),
                 commands::moderation::lockdown(),
                 commands::moderation::unlock(),
+                commands::moderation::scan(),
+                commands::moderation::threatcheck(),
+                commands::casino::poker(),
+                commands::casino::blackjack(),
+                commands::casino::slots(),
+                commands::casino::roulette(),
+                commands::casino::coinflip(),
                 commands::community::profile(),
                 commands::community::daily(),
                 commands::community::balance(),
@@ -117,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::community::marry(),
                 commands::community::divorce(),
                 commands::community::ask(),
+                commands::community::image(),
             ],
             prefix_options: poise::PrefixFrameworkOptions {
                 prefix: Some("!".into()),
@@ -140,10 +149,13 @@ async fn main() -> anyhow::Result<()> {
                             services::spawn_background_tasks(ctx.clone(), data.state.clone());
                         }
                         FullEvent::GuildMemberAddition { new_member } => {
-                            services::handle_member_join(ctx, &data.state, new_member).await;
+                            services::handle_member_join(ctx, &data.state, &data.config, new_member).await;
                         }
                         FullEvent::Message { new_message } => {
                             services::handle_message(ctx, &data.state, &data.config, new_message).await;
+                        }
+                        FullEvent::GuildAuditLogEntryCreate { entry, guild_id } => {
+                            services::handle_audit_log_entry(ctx, &data.state, &data.config, entry, *guild_id).await;
                         }
                         _ => {}
                     }
@@ -165,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
 
     let intents = GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::GUILD_MEMBERS
+        | GatewayIntents::GUILD_MODERATION
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILDS;

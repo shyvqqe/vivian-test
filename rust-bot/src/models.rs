@@ -41,6 +41,8 @@ pub struct GuildSettings {
     pub moderate_links_enabled: bool,
     pub moderate_spam_enabled: bool,
     pub moderate_antiraid_enabled: bool,
+    pub virustotal_enabled: bool,
+    pub nukeguard_enabled: bool,
     pub antiraid_join_threshold: i64,
     pub jail_role_id: Option<String>,
     pub jail_duration_minutes: i64,
@@ -72,6 +74,8 @@ impl Default for GuildSettings {
             moderate_links_enabled: true,
             moderate_spam_enabled: true,
             moderate_antiraid_enabled: true,
+            virustotal_enabled: true,
+            nukeguard_enabled: true,
             antiraid_join_threshold: 8,
             jail_role_id: None,
             jail_duration_minutes: 30,
@@ -84,6 +88,18 @@ impl Default for GuildSettings {
             blocked_domains: vec!["bit.ly".to_string(), "tinyurl.com".to_string()],
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreatRecord {
+    pub entity_key: String,
+    pub bot_id: Option<String>,
+    pub bot_name: String,
+    pub verdict: String,
+    pub risk_score: i64,
+    pub summary: String,
+    pub sources: Vec<String>,
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

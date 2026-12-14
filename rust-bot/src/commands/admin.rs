@@ -17,6 +17,10 @@ pub enum ToggleSetting {
     Links,
     #[name = "spam"]
     Spam,
+    #[name = "virustotal"]
+    Virustotal,
+    #[name = "nukeguard"]
+    Nukeguard,
     #[name = "ai"]
     Ai,
     #[name = "profiles"]
@@ -32,6 +36,8 @@ impl ToggleSetting {
             Self::Antiraid => "antiraid",
             Self::Links => "links",
             Self::Spam => "spam",
+            Self::Virustotal => "virustotal",
+            Self::Nukeguard => "nukeguard",
             Self::Ai => "ai",
             Self::Profiles => "profiles",
         }
@@ -159,6 +165,8 @@ pub async fn config(
                 ToggleSetting::Antiraid => !s.moderate_antiraid_enabled,
                 ToggleSetting::Links => !s.moderate_links_enabled,
                 ToggleSetting::Spam => !s.moderate_spam_enabled,
+                ToggleSetting::Virustotal => !s.virustotal_enabled,
+                ToggleSetting::Nukeguard => !s.nukeguard_enabled,
                 ToggleSetting::Ai => !s.ai_assistant_enabled,
                 ToggleSetting::Profiles => !s.public_profiles_enabled,
             });
@@ -169,6 +177,8 @@ pub async fn config(
                 ToggleSetting::Antiraid => s.moderate_antiraid_enabled = flag,
                 ToggleSetting::Links => s.moderate_links_enabled = flag,
                 ToggleSetting::Spam => s.moderate_spam_enabled = flag,
+                ToggleSetting::Virustotal => s.virustotal_enabled = flag,
+                ToggleSetting::Nukeguard => s.nukeguard_enabled = flag,
                 ToggleSetting::Ai => s.ai_assistant_enabled = flag,
                 ToggleSetting::Profiles => s.public_profiles_enabled = flag,
             }
@@ -243,13 +253,15 @@ pub async fn config(
             false,
         )
         .field(
-            "Guard & Automod",
+            "Guard, VirusTotal & Anti-Nuke",
             format!(
-                "Anti-raid: **{}** ({}/15s) · Links: **{}** · Spam: **{}** · Jail: **{}m**",
+                "Anti-raid: **{}** ({}/15s) · Links: **{}** · Spam: **{}** · VirusTotal: **{}** · Anti-Nuke: **{}** · Jail: **{}m**",
                 if settings.moderate_antiraid_enabled { "On" } else { "Off" },
                 settings.antiraid_join_threshold,
                 if settings.moderate_links_enabled { "On" } else { "Off" },
                 if settings.moderate_spam_enabled { "On" } else { "Off" },
+                if settings.virustotal_enabled { "On" } else { "Off" },
+                if settings.nukeguard_enabled { "On" } else { "Off" },
                 settings.jail_duration_minutes,
             ),
             false,
@@ -356,13 +368,18 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
             false,
         )
         .field(
-            "Guard & Moderation",
-            "`/warn`, `/warnings`, `/jail`, `/unjail`, `/mute`, `/unmute`, `/kick`, `/ban`, `/purge`, `/lockdown`, `/unlock`, `/logs`",
+            "Guard, VirusTotal & Anti-Nuke",
+            "`/scan`, `/threatcheck`, `/warn`, `/warnings`, `/jail`, `/unjail`, `/mute`, `/unmute`, `/kick`, `/ban`, `/purge`, `/lockdown`, `/unlock`, `/logs`",
+            false,
+        )
+        .field(
+            "Casino (Daily Coins)",
+            "`/poker`, `/blackjack`, `/slots`, `/roulette`, `/coinflip`",
             false,
         )
         .field(
             "Community, Economy & AI",
-            "`/profile`, `/daily`, `/balance`, `/pay`, `/leaderboard`, `/set_profile`, `/wall_post`, `/friend`, `/marry`, `/divorce`, `/ask`, `@Vivian`",
+            "`/profile`, `/daily`, `/balance`, `/pay`, `/leaderboard`, `/set_profile`, `/wall_post`, `/friend`, `/marry`, `/divorce`, `/ask`, `/image`, `@Vivian`",
             false,
         )
         .field(

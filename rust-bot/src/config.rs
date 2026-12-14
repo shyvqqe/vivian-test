@@ -18,6 +18,7 @@ pub struct AppConfig {
     pub nodelink_url: String,
     pub nodelink_password: String,
     pub gemini_api_key: Option<String>,
+    pub virustotal_api_key: Option<String>,
     pub fish_audio_api_key: Option<String>,
     pub fish_audio_voice_id: Option<String>,
     pub fish_audio_model: Option<String>,
@@ -61,6 +62,11 @@ impl AppConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let virustotal_api_key = env::var("VIRUSTOTAL_API_KEY")
+            .or_else(|_| env::var("VT_API_KEY"))
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let fish_audio_api_key = env::var("FISH_AUDIO_API_KEY")
             .ok()
             .map(|v| v.trim().to_string())
@@ -89,6 +95,7 @@ impl AppConfig {
             nodelink_url,
             nodelink_password,
             gemini_api_key,
+            virustotal_api_key,
             fish_audio_api_key,
             fish_audio_voice_id,
             fish_audio_model,

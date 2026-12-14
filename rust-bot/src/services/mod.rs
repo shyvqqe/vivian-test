@@ -1,11 +1,12 @@
 use crate::cards;
 use crate::config::AppConfig;
+use crate::security;
 use crate::store::BotState;
 use anyhow::{anyhow, Result};
 use chrono::{Timelike, Utc};
 use poise::serenity_prelude::{
-    self as serenity, CreateAttachment, CreateEmbed, CreateMessage, GuildId, Member, Message,
-    RoleId, UserId,
+    self as serenity, AuditLogEntry, CreateAttachment, CreateEmbed, CreateMessage, GuildId,
+    Member, Message, RoleId, UserId,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -60,8 +61,8 @@ pub async fn ask_vivian_ai(
         "Ты Vivian — умный, дружелюбный и лаконичный ИИ-помощник Discord-сервера \"{guild_name}\". \
          Отвечай на языке пользователя (обычно русский или английский), по делу и не длиннее 1700 символов. \
          Собеседник: {user_name} (уровень {level}, баланс {balance} {currency}). \
-         Команды бота: /play (музыка YouTube/SoundCloud/Spotify/Яндекс), /voice (озвучка текста в войсе), \
-         /profile (графическая карточка профиля), /daily, /leaderboard, /wall_post, /ask, /help."
+         Команды бота: /play (музыка), /voice (озвучка текста в войсе через Fish Audio), /image (генерация картинок), \
+         /profile (графическая карточка), /poker, /blackjack, /slots, /roulette, /coinflip, /scan (VirusTotal), /threatcheck (Anti-Nuke), /ask, /help."
     );
 
     let mut contents: Vec<Value> = history_turns
@@ -129,10 +130,203 @@ pub async fn ask_vivian_ai(
     Ok(answer)
 }
 
-pub async fn handle_member_join(ctx: &serenity::Context, state: &BotState, member: &Member) {
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let has_b1 = i + 1 < input.len();
+        let has_b2 = i + 2 < input.len();
+        let b1 = if has_b1 { input[i + 1] } else { 0 };
+        let b2 = if has_b2 { input[i + 2] } else { 0 };
+
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if has_b1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if has_b2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+
+    for b in cleaned {
+        if b == b'=' {
+            break;
+        }
+        let Some(v) = val(b) else {
+            return Err(anyhow!("Invalid base64 character"));
+        };
+        buf[count] = v;
+        count += 1;
+        if count == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            out.push((buf[2] << 6) | buf[3]);
+            count = 0;
+        }
+    }
+
+    if count == 2 {
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+    } else if count == 3 {
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+        out.push((buf[1] << 4) | (buf[2] >> 2));
+    }
+
+    Ok(out)
+}
+
+pub async fn generate_vivian_image(
+    http: &reqwest::Client,
+    api_key: &str,
+    prompt: &str,
+    aspect_ratio: &str,
+    reference: Option<(&[u8], &str)>,
+) -> Result<(Vec<u8>, String, Option<String>)> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Укажи описание картинки."));
+    }
+
+    let mut parts = Vec::new();
+    if let Some((img_bytes, mime)) = reference {
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": encode_base64(img_bytes),
+            }
+        }));
+    }
+    parts.push(json!({ "text": trimmed }));
+
+    let body = json!({
+        "contents": { "parts": parts },
+        "generationConfig": {
+            "imageConfig": {
+                "aspectRatio": aspect_ratio
+            }
+        }
+    });
+
+    let models = ["gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"];
+    let mut last_err = String::new();
+
+    for model in models {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        );
+        let resp = http
+            .post(url)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            last_err = format!("Model {model} returned 404");
+            continue;
+        }
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 403 || status.as_u16() == 429 {
+                return Err(anyhow!(
+                    "Генерация изображений требует платный тариф/квоту у GEMINI_API_KEY (HTTP {status})."
+                ));
+            }
+            return Err(anyhow!("Gemini image API HTTP {status}: {}", err_body.chars().take(180).collect::<String>()));
+        }
+
+        let payload: Value = resp.json().await?;
+        let mut caption: Option<String> = None;
+        if let Some(res_parts) = payload["candidates"][0]["content"]["parts"].as_array() {
+            for p in res_parts {
+                if p["thought"].as_bool() == Some(true) {
+                    continue;
+                }
+                if let Some(txt) = p["text"].as_str() {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        caption = Some(t.chars().take(300).collect());
+                    }
+                }
+                if let Some(b64) = p["inlineData"]["data"].as_str() {
+                    let mime = p["inlineData"]["mimeType"]
+                        .as_str()
+                        .unwrap_or("image/png")
+                        .to_string();
+                    let bytes = decode_base64(b64)?;
+                    return Ok((bytes, mime, caption));
+                }
+            }
+        }
+        last_err = "Модель не вернула изображение в ответе.".to_string();
+    }
+
+    Err(anyhow!("{last_err}"))
+}
+
+pub async fn handle_member_join(
+    ctx: &serenity::Context,
+    state: &BotState,
+    config: &AppConfig,
+    member: &Member,
+) {
     let guild_id_str = member.guild_id.to_string();
     let settings = state.get_or_init_guild_settings(&guild_id_str).await;
     let now_ts = Utc::now().timestamp();
+
+    if member.user.bot && settings.nukeguard_enabled {
+        let assessment = security::investigate_bot_threat(
+            state,
+            config,
+            Some(&member.user.id.to_string()),
+            &member.user.name,
+            false,
+        )
+        .await;
+        if assessment.is_malicious {
+            let _ = security::ban_threat_everywhere(
+                ctx,
+                state,
+                member.user.id,
+                &member.user.name,
+                &assessment.summary,
+                &assessment.sources,
+            )
+            .await;
+            return;
+        }
+    }
 
     for role_str in &settings.auto_role_ids {
         if let Ok(role_id) = role_str.parse::<u64>() {
@@ -268,6 +462,50 @@ pub async fn handle_message(
         }
     }
 
+    if settings.virustotal_enabled && !is_staff {
+        if let Some(vt_key) = config.virustotal_api_key.as_deref() {
+            if let Some(report) = security::auto_check_message_virustotal(state, vt_key, msg).await {
+                let _ = msg.delete(&ctx.http).await;
+                let warn_desc = format!(
+                    "Сообщение <@{}> удалено: VirusTotal обнаружил угрозу (`{}`).\n\
+                     Malicious: **{}** · Suspicious: **{}**\n[Отчёт VirusTotal]({})",
+                    msg.author.id,
+                    report.target_label,
+                    report.malicious,
+                    report.suspicious,
+                    report.permalink
+                );
+                let embed = CreateEmbed::new()
+                    .title("VirusTotal · Опасный файл или ссылка")
+                    .description(&warn_desc)
+                    .color(0xE05A6D);
+                let _ = msg
+                    .channel_id
+                    .send_message(&ctx.http, CreateMessage::new().embed(embed.clone()))
+                    .await;
+                if let Some(ch_id) = settings
+                    .log_channel_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let _ = serenity::ChannelId::new(ch_id)
+                        .send_message(&ctx.http, CreateMessage::new().embed(embed))
+                        .await;
+                }
+                state
+                    .push_audit_log(
+                        &guild_id_str,
+                        "virustotal_threat_blocked",
+                        "Vivian Security",
+                        &msg.author.name,
+                        &format!("VT malicious={} ({})", report.malicious, report.target_label),
+                    )
+                    .await;
+                return;
+            }
+        }
+    }
+
     if settings.moderate_spam_enabled && !is_staff && !msg.content.trim().is_empty() {
         let now_ts = Utc::now().timestamp();
         let key = format!("{guild_id_str}:{}", msg.author.id);
@@ -387,6 +625,148 @@ pub async fn handle_message(
                     }
                 }
             }
+        }
+    }
+}
+
+pub async fn handle_audit_log_entry(
+    ctx: &serenity::Context,
+    state: &BotState,
+    config: &AppConfig,
+    entry: &AuditLogEntry,
+    guild_id: GuildId,
+) {
+    let guild_id_str = guild_id.to_string();
+    let settings = state.get_or_init_guild_settings(&guild_id_str).await;
+    if !settings.nukeguard_enabled {
+        return;
+    }
+
+    let action_code = serde_json::to_value(&entry.action)
+        .ok()
+        .and_then(|v| v.as_u64());
+
+    if action_code == Some(28) {
+        if let Some(target_generic) = entry.target_id {
+            let target_uid = UserId::new(target_generic.get());
+            if target_uid != ctx.cache.current_user().id {
+                if let Ok(user) = target_uid.to_user(&ctx.http).await {
+                    if user.bot {
+                        let assessment = security::investigate_bot_threat(
+                            state,
+                            config,
+                            Some(&user.id.to_string()),
+                            &user.name,
+                            false,
+                        )
+                        .await;
+                        if assessment.is_malicious {
+                            let _ = security::ban_threat_everywhere(
+                                ctx,
+                                state,
+                                user.id,
+                                &user.name,
+                                &assessment.summary,
+                                &assessment.sources,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if !matches!(action_code, Some(12 | 20 | 22 | 32 | 50)) {
+        return;
+    }
+
+    let bot_self_id = ctx.cache.current_user().id;
+    let owner_id = ctx.cache.guild(guild_id).map(|g| g.owner_id);
+    if entry.user_id == bot_self_id || Some(entry.user_id) == owner_id {
+        return;
+    }
+
+    let now_ts = Utc::now().timestamp();
+    let key = format!("{guild_id_str}:{}", entry.user_id);
+    let burst = {
+        let mut windows = state.nuke_windows.write().await;
+        let deque = windows.entry(key.clone()).or_insert_with(VecDeque::new);
+        deque.push_back(now_ts);
+        while let Some(&front) = deque.front() {
+            if now_ts - front > 15 {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        let len = deque.len();
+        if len >= 3 {
+            deque.clear();
+        }
+        len
+    };
+
+    if burst >= 3 {
+        let actor_user = entry.user_id.to_user(&ctx.http).await.ok();
+        let actor_name = actor_user
+            .as_ref()
+            .map(|u| u.name.clone())
+            .unwrap_or_else(|| entry.user_id.to_string());
+        let is_bot = actor_user.as_ref().map(|u| u.bot).unwrap_or(false);
+        let reason = format!(
+            "Vivian Anti-Nuke: массовое удаление каналов/ролей или баны ({burst} действий за 15с)"
+        );
+
+        let _ = guild_id
+            .ban_with_reason(&ctx.http, entry.user_id, 0, &reason)
+            .await;
+
+        state
+            .push_audit_log(
+                &guild_id_str,
+                "nukeguard_mass_action_ban",
+                "Vivian Anti-Nuke",
+                &actor_name,
+                &reason,
+            )
+            .await;
+
+        if is_bot {
+            security::record_global_malicious(
+                state,
+                Some(&entry.user_id.to_string()),
+                &actor_name,
+                100,
+                &reason,
+                &[],
+            )
+            .await;
+            let _ = security::ban_threat_everywhere(
+                ctx,
+                state,
+                entry.user_id,
+                &actor_name,
+                &reason,
+                &[],
+            )
+            .await;
+        } else if let Some(ch_id) = settings
+            .log_channel_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            let embed = CreateEmbed::new()
+                .title("Anti-Nuke · Попытка сноса остановлена")
+                .description(format!(
+                    "**{actor_name}** (`{}`) забанен за массовые деструктивные действия за 15 секунд.",
+                    entry.user_id
+                ))
+                .color(0xE05A6D);
+            let _ = serenity::ChannelId::new(ch_id)
+                .send_message(&ctx.http, CreateMessage::new().embed(embed))
+                .await;
         }
     }
 }

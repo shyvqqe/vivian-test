@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod casino;
 pub mod community;
 pub mod moderation;
 pub mod music;

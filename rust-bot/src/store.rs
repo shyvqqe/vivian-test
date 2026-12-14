@@ -1,5 +1,6 @@
 use crate::models::{
     AuditLogEntry, GuildDataStore, GuildSettings, MemberRecord, MusicState, PersistentDatabase,
+    ThreatRecord,
 };
 use crate::music::NodeLinkManager;
 use anyhow::Result;
@@ -18,8 +19,10 @@ pub struct BotState {
     pub sqlite_conn: Arc<Mutex<Connection>>,
     pub music: Arc<RwLock<HashMap<String, MusicState>>>,
     pub join_windows: Arc<RwLock<HashMap<String, VecDeque<i64>>>>,
+    pub nuke_windows: Arc<RwLock<HashMap<String, VecDeque<i64>>>>,
     pub msg_dedup: Arc<RwLock<HashMap<String, VecDeque<(i64, String)>>>>,
     pub ai_history: Arc<RwLock<HashMap<String, Vec<(String, String)>>>>,
+    pub vt_cache: Arc<RwLock<HashMap<String, (i64, bool, u64, u64, String)>>>,
     pub http_client: reqwest::Client,
     pub serenity_http: Arc<RwLock<Option<Arc<Http>>>>,
     pub serenity_cache: Arc<RwLock<Option<Arc<Cache>>>>,
@@ -56,6 +59,16 @@ impl BotState {
                      answer TEXT NOT NULL,
                      author_name TEXT NOT NULL,
                      created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS threat_intel (
+                     entity_key TEXT PRIMARY KEY,
+                     bot_id TEXT,
+                     bot_name TEXT NOT NULL,
+                     verdict TEXT NOT NULL,
+                     risk_score INTEGER NOT NULL,
+                     summary TEXT NOT NULL,
+                     sources_json TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
                  );",
             )?;
 
@@ -111,8 +124,10 @@ impl BotState {
             sqlite_conn: Arc::new(Mutex::new(conn)),
             music: Arc::new(RwLock::new(HashMap::new())),
             join_windows: Arc::new(RwLock::new(HashMap::new())),
+            nuke_windows: Arc::new(RwLock::new(HashMap::new())),
             msg_dedup: Arc::new(RwLock::new(HashMap::new())),
             ai_history: Arc::new(RwLock::new(HashMap::new())),
+            vt_cache: Arc::new(RwLock::new(HashMap::new())),
             http_client: reqwest::Client::new(),
             serenity_http: Arc::new(RwLock::new(None)),
             serenity_cache: Arc::new(RwLock::new(None)),
@@ -187,6 +202,120 @@ impl BotState {
             }
         })
         .await;
+    }
+
+    pub async fn get_threat_intel(&self, bot_id: Option<&str>, bot_name: &str) -> Option<ThreatRecord> {
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let id_key = bot_id.map(|id| format!("id:{id}"));
+        let clean_name = bot_name.trim().to_lowercase();
+        let name_key = if clean_name.is_empty() {
+            None
+        } else {
+            Some(format!("name:{clean_name}"))
+        };
+
+        tokio::task::spawn_blocking(move || -> Option<ThreatRecord> {
+            let conn = conn_arc.lock().ok()?;
+            for key_opt in [&id_key, &name_key] {
+                let Some(key) = key_opt else { continue };
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT entity_key, bot_id, bot_name, verdict, risk_score, summary, sources_json, updated_at
+                         FROM threat_intel WHERE entity_key = ?1 LIMIT 1",
+                    )
+                    .ok()?;
+                let row = stmt.query_row(params![key], |r| {
+                    let sources_raw: String = r.get(6)?;
+                    let sources: Vec<String> = serde_json::from_str(&sources_raw).unwrap_or_default();
+                    Ok(ThreatRecord {
+                        entity_key: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        bot_name: r.get(2)?,
+                        verdict: r.get(3)?,
+                        risk_score: r.get(4)?,
+                        summary: r.get(5)?,
+                        sources,
+                        updated_at: r.get(7)?,
+                    })
+                });
+                if let Ok(found) = row {
+                    return Some(found);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub async fn upsert_threat_intel(&self, record: &ThreatRecord) {
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let rec = record.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = conn_arc.lock() {
+                let sources_json = serde_json::to_string(&rec.sources).unwrap_or_else(|_| "[]".to_string());
+                let _ = conn.execute(
+                    "INSERT INTO threat_intel (entity_key, bot_id, bot_name, verdict, risk_score, summary, sources_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(entity_key) DO UPDATE SET
+                     bot_id = COALESCE(excluded.bot_id, threat_intel.bot_id),
+                     bot_name = excluded.bot_name,
+                     verdict = excluded.verdict,
+                     risk_score = excluded.risk_score,
+                     summary = excluded.summary,
+                     sources_json = excluded.sources_json,
+                     updated_at = excluded.updated_at",
+                    params![
+                        rec.entity_key,
+                        rec.bot_id,
+                        rec.bot_name,
+                        rec.verdict,
+                        rec.risk_score,
+                        rec.summary,
+                        sources_json,
+                        rec.updated_at
+                    ],
+                );
+            }
+        })
+        .await;
+    }
+
+    pub async fn list_threat_intel(&self, verdict: &str, limit: usize) -> Vec<ThreatRecord> {
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let v = verdict.to_string();
+        let lim = limit.clamp(1, 50) as i64;
+        tokio::task::spawn_blocking(move || -> Vec<ThreatRecord> {
+            let Ok(conn) = conn_arc.lock() else {
+                return Vec::new();
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT entity_key, bot_id, bot_name, verdict, risk_score, summary, sources_json, updated_at
+                 FROM threat_intel WHERE verdict = ?1 ORDER BY updated_at DESC LIMIT ?2",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![v, lim], |r| {
+                let sources_raw: String = r.get(6)?;
+                let sources: Vec<String> = serde_json::from_str(&sources_raw).unwrap_or_default();
+                Ok(ThreatRecord {
+                    entity_key: r.get(0)?,
+                    bot_id: r.get(1)?,
+                    bot_name: r.get(2)?,
+                    verdict: r.get(3)?,
+                    risk_score: r.get(4)?,
+                    summary: r.get(5)?,
+                    sources,
+                    updated_at: r.get(7)?,
+                })
+            }) else {
+                return Vec::new();
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn get_or_init_guild_settings(&self, guild_id: &str) -> GuildSettings {

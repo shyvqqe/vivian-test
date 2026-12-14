@@ -3,7 +3,7 @@ use crate::commands::{Context, Error};
 use crate::models::{MemberRecord, MemberStub, WallPost};
 use crate::services;
 use chrono::Utc;
-use poise::serenity_prelude::{CreateAttachment, CreateEmbed, User};
+use poise::serenity_prelude::{Attachment, CreateAttachment, CreateEmbed, User};
 
 const EMBED_ACCENT: u32 = 0xBFB0D0;
 
@@ -593,5 +593,129 @@ pub async fn ask(
             ctx.say("Unable to reach AI service right now.").await?;
         }
     }
+    Ok(())
+}
+
+#[derive(Debug, poise::ChoiceParameter)]
+pub enum ImageRatio {
+    #[name = "1:1"]
+    Square,
+    #[name = "16:9"]
+    Wide,
+    #[name = "9:16"]
+    Portrait,
+    #[name = "4:3"]
+    Classic,
+    #[name = "3:4"]
+    Vertical,
+}
+
+impl ImageRatio {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Square => "1:1",
+            Self::Wide => "16:9",
+            Self::Portrait => "9:16",
+            Self::Classic => "4:3",
+            Self::Vertical => "3:4",
+        }
+    }
+}
+
+#[doc = "Generate or edit an image with AI"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn image(
+    ctx: Context<'_>,
+    #[description = "Prompt describing the image to create or edit"] prompt: String,
+    #[description = "Aspect ratio (1:1, 16:9, 9:16, 4:3, 3:4)"] ratio: Option<ImageRatio>,
+    #[description = "Optional reference image to edit"] reference: Option<Attachment>,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    let settings = ctx
+        .data()
+        .state
+        .get_or_init_guild_settings(&guild_id)
+        .await;
+    if !settings.ai_assistant_enabled {
+        ctx.say("AI-функции отключены на этом сервере (`/config module:ai`).")
+            .await?;
+        return Ok(());
+    }
+    let Some(api_key) = ctx.data().config.gemini_api_key.as_deref() else {
+        ctx.say("GEMINI_API_KEY не настроен на хосте бота.")
+            .await?;
+        return Ok(());
+    };
+
+    let ref_data: Option<(Vec<u8>, String)> = if let Some(att) = reference {
+        if att.size > 12 * 1024 * 1024 {
+            ctx.say("Референсное изображение должно быть меньше 12 МБ.")
+                .await?;
+            return Ok(());
+        }
+        let mime = att
+            .content_type
+            .clone()
+            .filter(|m| m.starts_with("image/"))
+            .unwrap_or_else(|| "image/png".to_string());
+        let bytes = ctx
+            .data()
+            .state
+            .http_client
+            .get(&att.url)
+            .send()
+            .await?
+            .bytes()
+            .await?
+            .to_vec();
+        Some((bytes, mime))
+    } else {
+        None
+    };
+
+    let ref_slice = ref_data
+        .as_ref()
+        .map(|(b, m)| (b.as_slice(), m.as_str()));
+    let aspect = ratio.as_ref().map(|r| r.as_str()).unwrap_or("1:1");
+
+    match services::generate_vivian_image(
+        &ctx.data().state.http_client,
+        api_key,
+        &prompt,
+        aspect,
+        ref_slice,
+    )
+    .await
+    {
+        Ok((bytes, mime, caption)) => {
+            let ext = if mime.contains("jpeg") || mime.contains("jpg") {
+                "jpg"
+            } else if mime.contains("webp") {
+                "webp"
+            } else {
+                "png"
+            };
+            let filename = format!("vivian_image.{ext}");
+            let mut desc = format!("**Промпт:** {prompt}\n**Формат:** `{aspect}`");
+            if let Some(cap) = caption {
+                desc.push_str(&format!("\n{cap}"));
+            }
+            let embed = CreateEmbed::new()
+                .title(format!("Vivian Image · {}", ctx.author().name))
+                .description(desc)
+                .image(format!("attachment://{filename}"))
+                .color(EMBED_ACCENT);
+            let reply = poise::CreateReply::default()
+                .attachment(CreateAttachment::bytes(bytes, filename))
+                .embed(embed);
+            ctx.send(reply).await?;
+        }
+        Err(err) => {
+            ctx.say(format!("Не удалось создать изображение: {err}"))
+                .await?;
+        }
+    }
+
     Ok(())
 }
