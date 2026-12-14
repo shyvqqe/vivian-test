@@ -1,763 +1,241 @@
 use crate::models::{LoopMode, MusicState, MusicTrack};
 use crate::store::BotState;
 use anyhow::{anyhow, Result};
-use poise::serenity_prelude::{self as serenity, ChannelId, GuildId};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use futures::channel::mpsc::UnboundedSender;
+use futures::StreamExt;
+use poise::serenity_prelude::{
+    self as serenity, ChannelId, GuildId, ShardRunnerMessage, UserId, VoiceGatewayManager,
+    VoiceState,
+};
 use serde::Deserialize;
-use serde_json::Value;
-use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
-use songbird::input::{ChildContainer, HttpRequest, Input, RawAdapter};
-use songbird::Songbird;
+use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::{Command as StdCommand, Stdio};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-use symphonia::core::io::ReadOnlySource;
-use tokio::process::Command;
-use tokio::sync::RwLock;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Notify, RwLock};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use url::Url;
 
-const YTDLP_COOKIES_TIMEOUT_SECS: u64 = 14;
-const YTDLP_COOKIELESS_TIMEOUT_SECS: u64 = 10;
-const YTDLP_SOUNDCLOUD_TIMEOUT_SECS: u64 = 12;
-const STREAM_CACHE_TTL_SECS: u64 = 900;
-
-#[derive(Clone, Copy)]
-enum YtdlpMode {
-    YoutubeCookiesWeb,
-    YoutubeCookieless,
-    Other,
-}
-
-#[derive(Clone)]
-struct CachedStream {
-    url: String,
-    headers: Vec<(String, String)>,
-    content_length: Option<u64>,
-    protocol: Option<String>,
-    cached_at: Instant,
-}
-
-#[derive(Clone)]
-struct YtdlpRuntime {
-    ytdlp_bin: String,
-    cookies_path: Option<String>,
-    proxy: Option<String>,
-}
-
-static YTDLP_RUNTIME: OnceLock<YtdlpRuntime> = OnceLock::new();
-static STREAM_CACHE: OnceLock<RwLock<HashMap<String, CachedStream>>> = OnceLock::new();
-
-fn stream_cache() -> &'static RwLock<HashMap<String, CachedStream>> {
-    STREAM_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-fn decode_base64_str(input: &str) -> Option<Vec<u8>> {
-    let mut cleaned = Vec::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if !b.is_ascii_whitespace() {
-            cleaned.push(b);
-        }
-    }
-    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
-        return None;
-    }
-
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' | b'-' => Some(62),
-            b'/' | b'_' => Some(63),
-            _ => None,
-        }
-    }
-
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Some(out)
-}
-
-pub fn init_ytdlp_runtime(ytdlp_bin: &str) {
-    let _ = YTDLP_RUNTIME.get_or_init(|| {
-        let mut cookies_path = std::env::var("YTDLP_COOKIES_FILE")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty() && std::path::Path::new(v).exists());
-
-        if cookies_path.is_none() {
-            let target_path = "/tmp/yt-cookies.txt";
-            if let Ok(b64) = std::env::var("YTDLP_COOKIES_B64") {
-                let trimmed = b64.trim();
-                if !trimmed.is_empty() {
-                    if let Some(decoded) = decode_base64_str(trimmed) {
-                        if std::fs::write(target_path, decoded).is_ok() {
-                            cookies_path = Some(target_path.to_string());
-                        }
-                    } else {
-                        tracing::warn!("YTDLP_COOKIES_B64 is not valid base64");
-                    }
-                }
-            } else if let Ok(raw) = std::env::var("YTDLP_COOKIES") {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    let normalized = trimmed.replace("\\n", "\n");
-                    if std::fs::write(target_path, normalized.as_bytes()).is_ok() {
-                        cookies_path = Some(target_path.to_string());
-                    }
-                }
-            }
-        }
-
-        let proxy = std::env::var("YTDLP_PROXY")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-
-        if cookies_path.is_some() {
-            tracing::info!("yt-dlp cookies configured");
-        }
-        if proxy.is_some() {
-            tracing::info!("yt-dlp proxy configured");
-        }
-
-        YtdlpRuntime {
-            ytdlp_bin: ytdlp_bin.to_string(),
-            cookies_path,
-            proxy,
-        }
-    });
-}
-
-fn ytdlp_runtime() -> &'static YtdlpRuntime {
-    YTDLP_RUNTIME.get_or_init(|| YtdlpRuntime {
-        ytdlp_bin: "yt-dlp".to_string(),
-        cookies_path: None,
-        proxy: None,
-    })
-}
-
-fn ytdlp_args_for_mode(mode: YtdlpMode) -> Vec<String> {
-    let rt = ytdlp_runtime();
-    let mut args = vec![
-        "-4".to_string(),
-        "--no-playlist".to_string(),
-        "--no-warnings".to_string(),
-        "--no-check-formats".to_string(),
-        "--socket-timeout".to_string(),
-        "6".to_string(),
-        "--retries".to_string(),
-        "1".to_string(),
-        "--extractor-retries".to_string(),
-        "1".to_string(),
-        "-S".to_string(),
-        "proto,abr".to_string(),
-    ];
-
-    match mode {
-        YtdlpMode::YoutubeCookiesWeb => {
-            args.push("--js-runtimes".to_string());
-            args.push("deno".to_string());
-            if let Some(cookies) = &rt.cookies_path {
-                args.push("--cookies".to_string());
-                args.push(cookies.clone());
-            }
-            args.push("--extractor-args".to_string());
-            args.push("youtube:player_client=web".to_string());
-        }
-        YtdlpMode::YoutubeCookieless => {
-            args.push("--js-runtimes".to_string());
-            args.push("deno".to_string());
-            args.push("--extractor-args".to_string());
-            args.push("youtube:player_client=android_vr,tv".to_string());
-        }
-        YtdlpMode::Other => {}
-    }
-
-    if let Some(proxy) = &rt.proxy {
-        args.push("--proxy".to_string());
-        args.push(proxy.clone());
-    }
-
-    args
-}
-
-pub fn spawn_ytdlp_warmup(ytdlp_bin: String) {
-    tokio::spawn(async move {
-        let mode = if ytdlp_runtime().cookies_path.is_some() {
-            YtdlpMode::YoutubeCookiesWeb
-        } else {
-            YtdlpMode::YoutubeCookieless
-        };
-        let mut args = ytdlp_args_for_mode(mode);
-        args.extend([
-            "--simulate".to_string(),
-            "--quiet".to_string(),
-            "-f".to_string(),
-            "ba[protocol!*=m3u8]/ba".to_string(),
-            "ytsearch1:lofi".to_string(),
-        ]);
-        let started = Instant::now();
-        let mut cmd = Command::new(&ytdlp_bin);
-        cmd.args(&args).kill_on_drop(true);
-        match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => {
-                tracing::info!(
-                    "yt-dlp and Deno cache warmed up in {:.2}s",
-                    started.elapsed().as_secs_f32()
-                );
-            }
-            Ok(Ok(out)) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                tracing::warn!(
-                    "yt-dlp warm-up failed in {:.2}s: {stderr}",
-                    started.elapsed().as_secs_f32()
-                );
-            }
-            Ok(Err(err)) => {
-                tracing::warn!("yt-dlp warm-up failed to launch: {err}");
-            }
-            Err(_) => {
-                tracing::warn!("yt-dlp warm-up timed out after 30s");
-            }
-        }
-    });
+#[derive(Clone, Default)]
+struct GuildVoiceData {
+    channel_id: Option<String>,
+    session_id: Option<String>,
+    token: Option<String>,
+    endpoint: Option<String>,
+    sent_to_nodelink: bool,
 }
 
 #[derive(Deserialize)]
-struct SpotifyOEmbed {
+struct LoadTracksResponse {
+    #[serde(rename = "loadType")]
+    load_type: String,
+    #[serde(default)]
+    data: Value,
+}
+
+#[derive(Deserialize)]
+struct NodeLinkTrack {
+    encoded: String,
+    info: NodeLinkTrackInfo,
+}
+
+#[derive(Deserialize)]
+struct NodeLinkTrackInfo {
     title: Option<String>,
-    author_name: Option<String>,
+    author: Option<String>,
+    length: Option<u64>,
+    uri: Option<String>,
+    #[serde(rename = "sourceName")]
+    source_name: Option<String>,
 }
 
-struct ParsedMetadata {
-    title: String,
-    artist: String,
-    source_url: String,
-    source_platform: String,
-    duration_seconds: u64,
-    stream_url: Option<String>,
-    stream_headers: Vec<(String, String)>,
-    content_length: Option<u64>,
-    protocol: Option<String>,
+#[derive(Deserialize)]
+struct NodeLinkPlaylistData {
+    #[serde(default)]
+    tracks: Vec<NodeLinkTrack>,
 }
 
-pub fn detect_platform(query_or_url: &str) -> &'static str {
-    let lower = query_or_url.to_lowercase();
-    if lower.contains("open.spotify.com") || lower.starts_with("spotify:") {
-        "Spotify"
-    } else if lower.contains("music.yandex") {
-        "Yandex Music"
-    } else if lower.contains("soundcloud.com") {
-        "SoundCloud"
-    } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
-        "YouTube"
-    } else if lower.starts_with("http://") || lower.starts_with("https://") {
-        "Direct Stream"
+pub struct NodeLinkManager {
+    base_url: String,
+    ws_url: String,
+    password: String,
+    http: reqwest::Client,
+    bot_state: RwLock<Option<BotState>>,
+    bot_user_id: RwLock<Option<UserId>>,
+    shard_count: RwLock<u32>,
+    shards: RwLock<HashMap<u32, UnboundedSender<ShardRunnerMessage>>>,
+    session_id: RwLock<Option<String>>,
+    session_notify: Arc<Notify>,
+    voices: RwLock<HashMap<String, GuildVoiceData>>,
+    voice_notify: Arc<Notify>,
+}
+
+fn to_ws_url(base: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}/v4/websocket")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}/v4/websocket")
     } else {
-        "YouTube Search"
+        format!("ws://{trimmed}/v4/websocket")
     }
 }
 
-fn is_hls_stream(protocol: Option<&str>, url: &str) -> bool {
-    if let Some(proto) = protocol {
-        if proto.to_ascii_lowercase().contains("m3u8") {
-            return true;
-        }
-    }
-    url.to_ascii_lowercase().contains(".m3u8")
-}
-
-fn is_hls_entry(entry: &Value) -> bool {
-    let proto = entry.get("protocol").and_then(|v| v.as_str());
-    let url = extract_stream_url(entry).unwrap_or_default();
-    is_hls_stream(proto, &url)
-}
-
-fn normalize_spotify_url(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("spotify:track:") {
-        return format!("https://open.spotify.com/track/{rest}");
-    }
-    raw.to_string()
-}
-
-async fn resolve_external_title(
-    client: &reqwest::Client,
-    url: &str,
-    platform: &str,
-) -> Option<String> {
-    if platform == "Spotify" {
-        let normalized = normalize_spotify_url(url);
-        let endpoint = url::Url::parse_with_params(
-            "https://open.spotify.com/oembed",
-            &[("url", normalized.as_str())],
-        )
-        .ok()?;
-        let resp = client.get(endpoint.as_str()).send().await.ok()?;
-        if resp.status().is_success() {
-            let data = resp.json::<SpotifyOEmbed>().await.ok()?;
-            let title = data.title?;
-            if let Some(author) = data.author_name {
-                return Some(format!("{author} - {title}"));
-            }
-            return Some(title);
-        }
+impl NodeLinkManager {
+    pub fn new(base_url: String, password: String, http: reqwest::Client) -> Arc<Self> {
+        let trimmed = base_url.trim_end_matches('/').to_string();
+        let ws_url = to_ws_url(&trimmed);
+        Arc::new(Self {
+            base_url: trimmed,
+            ws_url,
+            password,
+            http,
+            bot_state: RwLock::new(None),
+            bot_user_id: RwLock::new(None),
+            shard_count: RwLock::new(1),
+            shards: RwLock::new(HashMap::new()),
+            session_id: RwLock::new(None),
+            session_notify: Arc::new(Notify::new()),
+            voices: RwLock::new(HashMap::new()),
+            voice_notify: Arc::new(Notify::new()),
+        })
     }
 
-    if platform == "Yandex Music" {
-        let resp = client
-            .get(url)
-            .header("User-Agent", "Mozilla/5.0")
-            .send()
-            .await
-            .ok()?;
-        if resp.status().is_success() {
-            let html = resp.text().await.ok()?;
-            if let Some(start) = html.find("<title>") {
-                if let Some(end) = html[start + 7..].find("</title>") {
-                    let raw_title = html[start + 7..start + 7 + end]
-                        .replace("— Яндекс Музыка", "")
-                        .replace("Яндекс Музыка", "")
-                        .trim()
-                        .to_string();
-                    if !raw_title.is_empty() {
-                        return Some(raw_title);
+    pub async fn attach_bot_state(&self, state: BotState) {
+        *self.bot_state.write().await = Some(state);
+    }
+
+    pub fn spawn_ws_loop(self: &Arc<Self>) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let user_id = loop {
+                    if let Some(uid) = *manager.bot_user_id.read().await {
+                        break uid;
                     }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+
+                if let Err(err) = manager.run_ws_session(user_id).await {
+                    tracing::warn!("NodeLink WebSocket disconnected: {err}");
                 }
+                *manager.session_id.write().await = None;
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-        }
-    }
-
-    None
-}
-
-fn extract_ytdlp_entry(root: &Value) -> Option<&Value> {
-    if let Some(entries) = root.get("entries").and_then(|v| v.as_array()) {
-        if let Some(progressive) = entries
-            .iter()
-            .find(|e| e.is_object() && extract_stream_url(e).is_some() && !is_hls_entry(e))
-        {
-            return Some(progressive);
-        }
-        if let Some(with_stream) = entries
-            .iter()
-            .find(|e| e.is_object() && extract_stream_url(e).is_some())
-        {
-            return Some(with_stream);
-        }
-        if let Some(first) = entries.iter().find(|e| e.is_object()) {
-            return Some(first);
-        }
-    }
-    if root.is_object() {
-        Some(root)
-    } else {
-        None
-    }
-}
-
-fn extract_stream_headers(entry: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let header_obj = entry
-        .get("http_headers")
-        .or_else(|| {
-            entry
-                .get("requested_downloads")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|d| d.get("http_headers"))
-        })
-        .and_then(|v| v.as_object());
-
-    if let Some(map) = header_obj {
-        for (k, v) in map {
-            if let Some(val_str) = v.as_str() {
-                out.push((k.clone(), val_str.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn extract_stream_url(entry: &Value) -> Option<String> {
-    let candidate = entry
-        .get("url")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            entry
-                .get("requested_downloads")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|d| d.get("url"))
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            entry
-                .get("requested_formats")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|d| d.get("url"))
-                .and_then(|v| v.as_str())
-        })?;
-    if candidate.starts_with("http://") || candidate.starts_with("https://") {
-        Some(candidate.to_string())
-    } else {
-        None
-    }
-}
-
-async fn query_ytdlp_with_mode(
-    ytdlp_bin: &str,
-    target: &str,
-    fallback_platform: &str,
-    mode: YtdlpMode,
-    timeout_secs: u64,
-) -> std::result::Result<ParsedMetadata, String> {
-    let mut args = ytdlp_args_for_mode(mode);
-    args.extend([
-        "--dump-single-json".to_string(),
-        "--quiet".to_string(),
-        "-f".to_string(),
-        "ba[protocol!*=m3u8][acodec^=opus]/ba[protocol!*=m3u8]/ba/bestaudio/best".to_string(),
-        target.to_string(),
-    ]);
-
-    let started = Instant::now();
-    let mut cmd = Command::new(ytdlp_bin);
-    cmd.args(&args).kill_on_drop(true);
-    let fut = cmd.output();
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
-        .await
-        .map_err(|_| {
-            tracing::warn!(
-                "yt-dlp timed out after {timeout_secs}s for {target}"
-            );
-            format!("yt-dlp timed out after {timeout_secs}s")
-        })?
-        .map_err(|e| format!("failed to start yt-dlp: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        tracing::warn!(
-            "yt-dlp lookup failed in {:.2}s for {target}: {stderr}",
-            started.elapsed().as_secs_f32()
-        );
-        return Err(if stderr.is_empty() {
-            "yt-dlp exited with an error".to_string()
-        } else {
-            stderr
         });
     }
 
-    let root: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid yt-dlp json output: {e}"))?;
-    let entry =
-        extract_ytdlp_entry(&root).ok_or_else(|| "no matching tracks found".to_string())?;
-    let source_url = entry
-        .get("webpage_url")
-        .or_else(|| entry.get("original_url"))
-        .or_else(|| entry.get("url"))
-        .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-        .ok_or_else(|| "track URL missing from yt-dlp result".to_string())?
-        .to_string();
-    let title = entry
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or(target)
-        .to_string();
-    let artist = entry
-        .get("artist")
-        .or_else(|| entry.get("uploader"))
-        .or_else(|| entry.get("channel"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(fallback_platform)
-        .to_string();
-    let source_platform = entry
-        .get("extractor_key")
-        .and_then(|v| v.as_str())
-        .unwrap_or(fallback_platform)
-        .to_string();
-    let duration_seconds = entry
-        .get("duration")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(180.0)
-        .max(0.0) as u64;
-    let stream_url = extract_stream_url(entry);
-    let stream_headers = extract_stream_headers(entry);
-    let content_length = entry
-        .get("filesize")
-        .or_else(|| entry.get("filesize_approx"))
-        .and_then(|v| v.as_u64());
-    let protocol = entry
-        .get("protocol")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    async fn run_ws_session(self: &Arc<Self>, user_id: UserId) -> Result<()> {
+        let mut req = self.ws_url.as_str().into_client_request()?;
+        req.headers_mut()
+            .insert("Authorization", HeaderValue::from_str(&self.password)?);
+        req.headers_mut()
+            .insert("User-Id", HeaderValue::from_str(&user_id.to_string())?);
+        req.headers_mut()
+            .insert("Client-Name", HeaderValue::from_static("vivian-bot/2.0.0"));
 
-    tracing::info!(
-        "Resolved '{}' via {} in {:.2}s (protocol={:?}, direct_stream={})",
-        title,
-        source_platform,
-        started.elapsed().as_secs_f32(),
-        protocol,
-        stream_url.is_some()
-    );
+        let (ws_stream, _) = connect_async(req).await?;
+        tracing::info!("Connected to NodeLink WebSocket at {}", self.ws_url);
+        let (_, mut read) = ws_stream.split();
 
-    Ok(ParsedMetadata {
-        title,
-        artist,
-        source_url,
-        source_platform,
-        duration_seconds,
-        stream_url,
-        stream_headers,
-        content_length,
-        protocol,
-    })
-}
-
-async fn query_youtube_target(
-    ytdlp_bin: &str,
-    target: &str,
-) -> std::result::Result<ParsedMetadata, String> {
-    if ytdlp_runtime().cookies_path.is_some() {
-        match query_ytdlp_with_mode(
-            ytdlp_bin,
-            target,
-            "YouTube",
-            YtdlpMode::YoutubeCookiesWeb,
-            YTDLP_COOKIES_TIMEOUT_SECS,
-        )
-        .await
-        {
-            Ok(meta) => return Ok(meta),
-            Err(cookie_err) => {
-                tracing::warn!(
-                    "YouTube cookies lookup failed for {target}, trying cookieless mobile fallback: {cookie_err}"
-                );
-                if let Ok(meta) = query_ytdlp_with_mode(
-                    ytdlp_bin,
-                    target,
-                    "YouTube",
-                    YtdlpMode::YoutubeCookieless,
-                    YTDLP_COOKIELESS_TIMEOUT_SECS,
-                )
-                .await
-                {
-                    return Ok(meta);
+        while let Some(msg_res) = read.next().await {
+            let msg = msg_res?;
+            let WsMessage::Text(text) = msg else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            match payload.get("op").and_then(|v| v.as_str()) {
+                Some("ready") => {
+                    if let Some(sid) = payload.get("sessionId").and_then(|v| v.as_str()) {
+                        *self.session_id.write().await = Some(sid.to_string());
+                        self.session_notify.notify_waiters();
+                        tracing::info!("NodeLink session ready (sessionId={sid})");
+                        self.resync_active_voices().await;
+                    }
                 }
-                return Err(cookie_err);
-            }
-        }
-    }
-
-    query_ytdlp_with_mode(
-        ytdlp_bin,
-        target,
-        "YouTube",
-        YtdlpMode::YoutubeCookieless,
-        YTDLP_COOKIELESS_TIMEOUT_SECS,
-    )
-    .await
-}
-
-async fn query_ytdlp_smart(
-    ytdlp_bin: &str,
-    target: &str,
-    fallback_platform: &str,
-) -> std::result::Result<ParsedMetadata, String> {
-    let lower = target.to_ascii_lowercase();
-    let is_youtube = lower.starts_with("ytsearch")
-        || lower.contains("youtube.com")
-        || lower.contains("youtu.be")
-        || fallback_platform == "YouTube";
-    if is_youtube {
-        query_youtube_target(ytdlp_bin, target).await
-    } else {
-        query_ytdlp_with_mode(
-            ytdlp_bin,
-            target,
-            fallback_platform,
-            YtdlpMode::Other,
-            YTDLP_SOUNDCLOUD_TIMEOUT_SECS,
-        )
-        .await
-    }
-}
-
-async fn cache_stream_and_build_track(
-    meta: ParsedMetadata,
-    title_override: Option<String>,
-    platform_override: Option<String>,
-    requested_by: &str,
-) -> MusicTrack {
-    let track_id = uuid::Uuid::new_v4().to_string();
-    if let Some(stream_url) = meta.stream_url {
-        let mut cache = stream_cache().write().await;
-        if cache.len() > 256 {
-            cache.retain(|_, v| v.cached_at.elapsed().as_secs() < STREAM_CACHE_TTL_SECS);
-        }
-        cache.insert(
-            track_id.clone(),
-            CachedStream {
-                url: stream_url,
-                headers: meta.stream_headers,
-                content_length: meta.content_length,
-                protocol: meta.protocol,
-                cached_at: Instant::now(),
-            },
-        );
-    }
-
-    MusicTrack {
-        id: track_id,
-        title: title_override.unwrap_or(meta.title),
-        artist: meta.artist,
-        source_url: meta.source_url,
-        source_platform: platform_override.unwrap_or(meta.source_platform),
-        duration_seconds: meta.duration_seconds,
-        requested_by: requested_by.to_string(),
-    }
-}
-
-fn is_youtube_bot_check(err: &str) -> bool {
-    let lower = err.to_lowercase();
-    lower.contains("confirm you")
-        || lower.contains("not a bot")
-        || lower.contains("sign in")
-        || lower.contains("cookies")
-}
-
-async fn search_youtube_with_soundcloud_fallback(
-    ytdlp_bin: &str,
-    search_term: &str,
-    requested_by: &str,
-    platform_label: Option<&str>,
-) -> Result<MusicTrack> {
-    let yt_query = format!("ytsearch1:{search_term}");
-    match query_youtube_target(ytdlp_bin, &yt_query).await {
-        Ok(meta) => {
-            Ok(cache_stream_and_build_track(
-                meta,
-                None,
-                platform_label.map(|p| p.to_string()),
-                requested_by,
-            )
-            .await)
-        }
-        Err(yt_err) => {
-            let sc_query = format!("scsearch5:{search_term}");
-            if let Ok(sc_meta) = query_ytdlp_with_mode(
-                ytdlp_bin,
-                &sc_query,
-                "SoundCloud",
-                YtdlpMode::Other,
-                YTDLP_SOUNDCLOUD_TIMEOUT_SECS,
-            )
-            .await
-            {
-                let label = if is_youtube_bot_check(&yt_err) {
-                    "SoundCloud (YouTube fallback)"
-                } else {
-                    "SoundCloud"
-                };
-                return Ok(cache_stream_and_build_track(
-                    sc_meta,
-                    None,
-                    Some(label.to_string()),
-                    requested_by,
-                )
-                .await);
-            }
-
-            if is_youtube_bot_check(&yt_err) {
-                return Err(anyhow!(
-                    "YouTube заблокировал IP сервера (нужны cookies: добавьте YTDLP_COOKIES_B64 в секреты Fly.io), и запасной поиск не дал результатов."
-                ));
-            }
-            Err(anyhow!("Не удалось найти трек: {yt_err}"))
-        }
-    }
-}
-
-pub async fn resolve_track_metadata(
-    client: &reqwest::Client,
-    ytdlp_bin: &str,
-    query: &str,
-    requested_by: &str,
-) -> Result<MusicTrack> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("Введите название трека или ссылку."));
-    }
-    let platform = detect_platform(trimmed);
-
-    if platform == "Spotify" || platform == "Yandex Music" {
-        if let Some(resolved_title) = resolve_external_title(client, trimmed, platform).await {
-            return search_youtube_with_soundcloud_fallback(
-                ytdlp_bin,
-                &resolved_title,
-                requested_by,
-                Some(platform),
-            )
-            .await;
-        }
-        return Err(anyhow!(
-            "Не удалось прочитать название трека из ссылки {platform}. Попробуйте отправить название песни текстом."
-        ));
-    }
-
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return match query_ytdlp_smart(ytdlp_bin, trimmed, platform).await {
-            Ok(meta) => {
-                Ok(
-                    cache_stream_and_build_track(meta, None, None, requested_by).await,
-                )
-            }
-            Err(err) => {
-                if is_youtube_bot_check(&err) {
-                    Err(anyhow!(
-                        "YouTube требует cookies на этом сервере (Sign in to confirm you're not a bot). Добавьте YTDLP_COOKIES_B64 в секреты Fly.io или отправьте название трека текстом."
-                    ))
-                } else {
-                    Err(anyhow!("Не удалось загрузить трек по ссылке: {err}"))
+                Some("event") => {
+                    self.handle_nodelink_event(&payload).await;
                 }
+                _ => {}
             }
+        }
+        Ok(())
+    }
+
+    async fn resync_active_voices(&self) {
+        let entries: Vec<(String, GuildVoiceData)> = {
+            let guard = self.voices.read().await;
+            guard
+                .iter()
+                .filter(|(_, v)| v.session_id.is_some() && v.token.is_some() && v.endpoint.is_some())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
         };
+        for (guild_id, data) in entries {
+            let _ = self.push_voice_to_nodelink(&guild_id, &data).await;
+        }
     }
 
-    search_youtube_with_soundcloud_fallback(ytdlp_bin, trimmed, requested_by, None).await
-}
+    async fn handle_nodelink_event(&self, payload: &Value) {
+        let event_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let guild_id = payload
+            .get("guildId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if guild_id.is_empty() {
+            return;
+        }
 
-struct TrackEndNotifier {
-    guild_id: String,
-    state: BotState,
-    manager: Arc<Songbird>,
-    discord_guild_id: GuildId,
-}
+        match event_type {
+            "TrackEndEvent" => {
+                let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(reason, "finished" | "loadFailed") {
+                    return;
+                }
+                self.advance_guild_queue(&guild_id).await;
+            }
+            "TrackExceptionEvent" => {
+                let msg = payload
+                    .get("exception")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown exception");
+                tracing::error!("NodeLink track exception in guild {guild_id}: {msg}");
+            }
+            "TrackStuckEvent" => {
+                let threshold = payload
+                    .get("thresholdMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                tracing::warn!("NodeLink track stuck in guild {guild_id} ({threshold}ms)");
+            }
+            "WebSocketClosedEvent" => {
+                let code = payload.get("code").and_then(|v| v.as_u64()).unwrap_or(0);
+                let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                tracing::warn!(
+                    "NodeLink voice websocket closed in guild {guild_id} (code={code}, reason={reason})"
+                );
+            }
+            _ => {}
+        }
+    }
 
-#[serenity::async_trait]
-impl VoiceEventHandler for TrackEndNotifier {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
-        self.state.track_handles.write().await.remove(&self.guild_id);
+    async fn advance_guild_queue(&self, guild_id: &str) {
+        let Some(state) = self.bot_state.read().await.clone() else {
+            return;
+        };
 
-        let (next_track, should_leave) = {
-            let mut music_map = self.state.music.write().await;
+        let (next_track, volume, should_leave) = {
+            let mut music_map = state.music.write().await;
             let entry = music_map
-                .entry(self.guild_id.clone())
-                .or_insert_with(|| MusicState::empty(&self.guild_id));
+                .entry(guild_id.to_string())
+                .or_insert_with(|| MusicState::empty(guild_id));
 
             let next = match entry.loop_mode {
                 LoopMode::Track => entry.current.clone(),
@@ -792,270 +270,540 @@ impl VoiceEventHandler for TrackEndNotifier {
             if leave {
                 entry.voice_channel_name = None;
             }
-            (next, leave)
+            (next, entry.volume, leave)
         };
 
         if let Some(track) = next_track {
-            if let Err(err) = start_playback_with_manager(
-                &self.manager,
-                &self.state,
-                self.discord_guild_id,
-                &track,
-            )
-            .await
-            {
-                tracing::error!("Failed to advance queue track: {err}");
+            if let Err(err) = self.play_track(guild_id, &track, volume).await {
+                tracing::error!("Failed to play next queued track in guild {guild_id}: {err}");
             }
         } else if should_leave {
-            let _ = self.manager.remove(self.discord_guild_id).await;
+            if let Ok(gid_num) = guild_id.parse::<u64>() {
+                let _ = self.leave_voice(GuildId::new(gid_num)).await;
+            }
         }
-        None
     }
-}
 
-struct TrackErrorNotifier {
-    guild_id: String,
+    async fn require_session_id(&self) -> Result<String> {
+        if let Some(sid) = self.session_id.read().await.clone() {
+            return Ok(sid);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(sid) = self.session_id.read().await.clone() {
+                return Ok(sid);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(anyhow!("NodeLink session is not connected yet"));
+            }
+            let _ = tokio::time::timeout(deadline - now, self.session_notify.notified()).await;
+        }
+    }
+
+    async fn patch_player(&self, guild_id: &str, body: Value) -> Result<()> {
+        let sid = self.require_session_id().await?;
+        let url = format!("{}/v4/sessions/{sid}/players/{guild_id}", self.base_url);
+        let resp = self
+            .http
+            .patch(&url)
+            .header("Authorization", &self.password)
+            .json(&body)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("NodeLink PATCH player failed ({status}): {text}"));
+        }
+        Ok(())
+    }
+
+    async fn delete_player(&self, guild_id: &str) -> Result<()> {
+        let Some(sid) = self.session_id.read().await.clone() else {
+            return Ok(());
+        };
+        let url = format!("{}/v4/sessions/{sid}/players/{guild_id}", self.base_url);
+        let _ = self
+            .http
+            .delete(&url)
+            .header("Authorization", &self.password)
+            .send()
+            .await;
+        Ok(())
+    }
+
+    async fn push_voice_to_nodelink(&self, guild_id: &str, data: &GuildVoiceData) -> Result<()> {
+        let (Some(session_id), Some(token), Some(endpoint)) =
+            (&data.session_id, &data.token, &data.endpoint)
+        else {
+            return Ok(());
+        };
+
+        let mut voice_obj = json!({
+            "token": token,
+            "endpoint": endpoint,
+            "sessionId": session_id,
+        });
+        if let Some(ch) = &data.channel_id {
+            voice_obj["channelId"] = json!(ch);
+        }
+
+        self.patch_player(guild_id, json!({ "voice": voice_obj })).await?;
+
+        if let Some(entry) = self.voices.write().await.get_mut(guild_id) {
+            entry.sent_to_nodelink = true;
+        }
+        self.voice_notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn send_gateway_voice_state(
+        &self,
+        guild_id: GuildId,
+        channel_id: Option<ChannelId>,
+    ) -> Result<()> {
+        let shard_count = (*self.shard_count.read().await).max(1);
+        let shard_id = ((guild_id.get() >> 22) % u64::from(shard_count)) as u32;
+        let sender = self
+            .shards
+            .read()
+            .await
+            .get(&shard_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Discord gateway shard {shard_id} is not registered"))?;
+
+        let payload = json!({
+            "op": 4,
+            "d": {
+                "guild_id": guild_id.to_string(),
+                "channel_id": channel_id.map(|c| c.to_string()),
+                "self_mute": false,
+                "self_deaf": true,
+            }
+        });
+
+        sender
+            .unbounded_send(ShardRunnerMessage::Message(WsMessage::Text(
+                payload.to_string(),
+            )))
+            .map_err(|err| anyhow!("Failed to send voice state update to Discord: {err}"))
+    }
+
+    pub async fn is_connected_in_guild(&self, guild_id: &str) -> bool {
+        self.voices
+            .read()
+            .await
+            .get(guild_id)
+            .map(|v| v.sent_to_nodelink && v.channel_id.is_some())
+            .unwrap_or(false)
+    }
+
+    pub async fn ensure_voice_connection(
+        &self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    ) -> Result<()> {
+        let gid = guild_id.to_string();
+        let target_ch = channel_id.to_string();
+        let _ = self.require_session_id().await?;
+
+        let (already_ready, needs_voice_push) = {
+            let mut map = self.voices.write().await;
+            let entry = map.entry(gid.clone()).or_default();
+            if entry.channel_id.as_deref() == Some(target_ch.as_str()) && entry.sent_to_nodelink {
+                (true, false)
+            } else {
+                let has_server = entry.session_id.is_some()
+                    && entry.token.is_some()
+                    && entry.endpoint.is_some();
+                let same_ch = entry.channel_id.as_deref() == Some(target_ch.as_str());
+                if !same_ch {
+                    entry.sent_to_nodelink = false;
+                }
+                (false, same_ch && has_server)
+            }
+        };
+
+        if already_ready {
+            return Ok(());
+        }
+
+        if needs_voice_push {
+            if let Some(data) = self.voices.read().await.get(&gid).cloned() {
+                self.push_voice_to_nodelink(&gid, &data).await?;
+                return Ok(());
+            }
+        }
+
+        self.send_gateway_voice_state(guild_id, Some(channel_id))
+            .await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(entry) = self.voices.read().await.get(&gid) {
+                if entry.sent_to_nodelink && entry.channel_id.as_deref() == Some(target_ch.as_str())
+                {
+                    return Ok(());
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(anyhow!(
+                    "Timed out waiting for Discord voice server confirmation"
+                ));
+            }
+            let _ = tokio::time::timeout(deadline - now, self.voice_notify.notified()).await;
+        }
+    }
+
+    pub async fn leave_voice(&self, guild_id: GuildId) -> Result<()> {
+        let gid = guild_id.to_string();
+        self.voices.write().await.remove(&gid);
+        self.delete_player(&gid).await?;
+        let _ = self.send_gateway_voice_state(guild_id, None).await;
+        Ok(())
+    }
+
+    pub async fn load_tracks(&self, identifier: &str) -> Result<LoadTracksResponse> {
+        let mut url = Url::parse(&format!("{}/v4/loadtracks", self.base_url))?;
+        url.query_pairs_mut().append_pair("identifier", identifier);
+
+        let resp = self
+            .http
+            .get(url)
+            .header("Authorization", &self.password)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("NodeLink loadtracks failed ({status}): {text}"));
+        }
+
+        let parsed = resp.json::<LoadTracksResponse>().await?;
+        Ok(parsed)
+    }
+
+    pub async fn play_track(&self, guild_id: &str, track: &MusicTrack, volume: u8) -> Result<()> {
+        let track_payload = if let Some(encoded) = &track.encoded {
+            json!({ "encoded": encoded })
+        } else {
+            json!({ "identifier": track.source_url })
+        };
+        let body = json!({
+            "track": track_payload,
+            "volume": u32::from(volume.min(200)),
+            "paused": false
+        });
+        self.patch_player(guild_id, body).await
+    }
+
+    pub async fn stop_track(&self, guild_id: &str) -> Result<()> {
+        self.patch_player(guild_id, json!({ "track": { "encoded": null } }))
+            .await
+    }
+
+    pub async fn set_paused(&self, guild_id: &str, paused: bool) -> Result<()> {
+        self.patch_player(guild_id, json!({ "paused": paused }))
+            .await
+    }
+
+    pub async fn set_volume(&self, guild_id: &str, volume: u8) -> Result<()> {
+        self.patch_player(guild_id, json!({ "volume": u32::from(volume.min(200)) }))
+            .await
+    }
+
+    pub async fn seek(&self, guild_id: &str, position_ms: u64) -> Result<()> {
+        self.patch_player(guild_id, json!({ "position": position_ms }))
+            .await
+    }
 }
 
 #[serenity::async_trait]
-impl VoiceEventHandler for TrackErrorNotifier {
-    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
-        if let EventContext::Track(list) = ctx {
-            for (state, handle) in *list {
-                tracing::error!(
-                    "Songbird track error in guild {} (uuid={}): {:?}",
-                    self.guild_id,
-                    handle.uuid(),
-                    state.playing
-                );
+impl VoiceGatewayManager for NodeLinkManager {
+    async fn initialise(&self, shard_count: u32, user_id: UserId) {
+        *self.shard_count.write().await = shard_count.max(1);
+        *self.bot_user_id.write().await = Some(user_id);
+    }
+
+    async fn register_shard(&self, shard_id: u32, sender: UnboundedSender<ShardRunnerMessage>) {
+        self.shards.write().await.insert(shard_id, sender);
+    }
+
+    async fn deregister_shard(&self, shard_id: u32) {
+        self.shards.write().await.remove(&shard_id);
+    }
+
+    async fn server_update(&self, guild_id: GuildId, endpoint: &Option<String>, token: &str) {
+        let gid = guild_id.to_string();
+        let Some(ep) = endpoint.clone() else {
+            return;
+        };
+
+        let snapshot = {
+            let mut map = self.voices.write().await;
+            let entry = map.entry(gid.clone()).or_default();
+            entry.token = Some(token.to_string());
+            entry.endpoint = Some(ep);
+            entry.sent_to_nodelink = false;
+            entry.clone()
+        };
+
+        if let Err(err) = self.push_voice_to_nodelink(&gid, &snapshot).await {
+            tracing::warn!("Failed to push voice server update to NodeLink: {err}");
+        }
+    }
+
+    async fn state_update(&self, guild_id: GuildId, voice_state: &VoiceState) {
+        if Some(voice_state.user_id) != *self.bot_user_id.read().await {
+            return;
+        }
+        let gid = guild_id.to_string();
+
+        if let Some(channel_id) = voice_state.channel_id {
+            let snapshot = {
+                let mut map = self.voices.write().await;
+                let entry = map.entry(gid.clone()).or_default();
+                let new_ch = Some(channel_id.to_string());
+                let changed = entry.session_id.as_deref() != Some(voice_state.session_id.as_str())
+                    || entry.channel_id != new_ch;
+                entry.session_id = Some(voice_state.session_id.clone());
+                entry.channel_id = new_ch;
+                if changed {
+                    entry.sent_to_nodelink = false;
+                }
+                entry.clone()
+            };
+
+            if let Err(err) = self.push_voice_to_nodelink(&gid, &snapshot).await {
+                tracing::warn!("Failed to push voice state update to NodeLink: {err}");
             }
-        }
-        None
-    }
-}
-
-async fn join_with_retry(
-    manager: &Arc<Songbird>,
-    guild_id: GuildId,
-    channel_id: ChannelId,
-) -> Result<Arc<tokio::sync::Mutex<songbird::Call>>> {
-    match manager.join(guild_id, channel_id).await {
-        Ok(lock) => Ok(lock),
-        Err(first_err) => {
-            tracing::warn!("First voice join attempt failed ({first_err}), retrying once...");
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            manager
-                .join(guild_id, channel_id)
-                .await
-                .map_err(|err| anyhow!("failed to join voice channel: {err}"))
-        }
-    }
-}
-
-pub async fn ensure_voice_connection(
-    ctx: &serenity::Context,
-    state: &BotState,
-    guild_id: GuildId,
-    channel_id: ChannelId,
-) -> Result<()> {
-    let manager = songbird::get(ctx)
-        .await
-        .ok_or_else(|| anyhow!("Songbird voice client is not initialized"))?;
-
-    if let Some(existing_lock) = manager.get(guild_id) {
-        let current_ch = existing_lock.lock().await.current_channel();
-        if current_ch.map(|c| c.0.get()) != Some(channel_id.get()) {
-            join_with_retry(&manager, guild_id, channel_id).await?;
-        }
-    } else {
-        let handler_lock = join_with_retry(&manager, guild_id, channel_id).await?;
-        let mut handler = handler_lock.lock().await;
-        handler.add_global_event(
-            Event::Track(TrackEvent::End),
-            TrackEndNotifier {
-                guild_id: guild_id.to_string(),
-                state: state.clone(),
-                manager: manager.clone(),
-                discord_guild_id: guild_id,
-            },
-        );
-        handler.add_global_event(
-            Event::Track(TrackEvent::Error),
-            TrackErrorNotifier {
-                guild_id: guild_id.to_string(),
-            },
-        );
-    }
-    Ok(())
-}
-
-fn spawn_ffmpeg_input(url: &str, headers: &[(String, String)]) -> Result<Input> {
-    let mut cmd = StdCommand::new("ffmpeg");
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "5",
-    ]);
-
-    if !headers.is_empty() {
-        let mut header_lines = String::new();
-        for (k, v) in headers {
-            let clean_k = k.replace(['\r', '\n'], "");
-            let clean_v = v.replace(['\r', '\n'], "");
-            if !clean_k.is_empty() && !clean_v.is_empty() {
-                header_lines.push_str(&format!("{clean_k}: {clean_v}\r\n"));
-            }
-        }
-        if !header_lines.is_empty() {
-            cmd.arg("-headers").arg(header_lines);
-        }
-    }
-
-    cmd.arg("-i")
-        .arg(url)
-        .args([
-            "-vn",
-            "-f",
-            "f32le",
-            "-acodec",
-            "pcm_f32le",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| anyhow!("failed to launch ffmpeg for audio stream: {e}"))?;
-    let source = ReadOnlySource::new(ChildContainer::from(child));
-    Ok(RawAdapter::new(source, 48000, 2).into())
-}
-
-fn build_audio_input(
-    client: &reqwest::Client,
-    url: &str,
-    headers_list: &[(String, String)],
-    content_length: Option<u64>,
-    protocol: Option<&str>,
-) -> Result<Input> {
-    if is_hls_stream(protocol, url) {
-        tracing::info!("Streaming HLS track via ffmpeg pipe (protocol={:?})", protocol);
-        return spawn_ffmpeg_input(url, headers_list);
-    }
-
-    let mut headers = HeaderMap::new();
-    for (k, v) in headers_list {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            headers.insert(name, val);
-        }
-    }
-    let mut req = HttpRequest::new_with_headers(client.clone(), url.to_string(), headers);
-    req.content_length = content_length;
-    Ok(req.into())
-}
-
-pub async fn start_playback_with_manager(
-    manager: &Arc<Songbird>,
-    state: &BotState,
-    guild_id: GuildId,
-    track: &MusicTrack,
-) -> Result<()> {
-    let handler_lock = manager
-        .get(guild_id)
-        .ok_or_else(|| anyhow!("Bot is not connected to a voice channel"))?;
-
-    let volume_scalar = {
-        let music_map = state.music.read().await;
-        music_map
-            .get(&guild_id.to_string())
-            .map(|m| f32::from(m.volume) / 100.0)
-            .unwrap_or(0.85)
-    };
-
-    let cached_stream = {
-        let cache = stream_cache().read().await;
-        cache.get(&track.id).and_then(|item| {
-            if item.cached_at.elapsed().as_secs() < STREAM_CACHE_TTL_SECS {
-                Some(item.clone())
-            } else {
-                None
-            }
-        })
-    };
-
-    let input = if let Some(cached) = cached_stream {
-        build_audio_input(
-            &state.http_client,
-            &cached.url,
-            &cached.headers,
-            cached.content_length,
-            cached.protocol.as_deref(),
-        )?
-    } else {
-        let ytdlp_bin = &ytdlp_runtime().ytdlp_bin;
-        match query_ytdlp_smart(ytdlp_bin, &track.source_url, &track.source_platform).await {
-            Ok(meta) => {
-                let stream_url = meta
-                    .stream_url
-                    .ok_or_else(|| anyhow!("No stream URL resolved for {}", track.title))?;
-                build_audio_input(
-                    &state.http_client,
-                    &stream_url,
-                    &meta.stream_headers,
-                    meta.content_length,
-                    meta.protocol.as_deref(),
-                )?
-            }
-            Err(err) => {
-                if track.source_url.starts_with("http://")
-                    || track.source_url.starts_with("https://")
-                {
-                    tracing::warn!(
-                        "yt-dlp refresh failed for '{}', falling back to direct ffmpeg: {err}",
-                        track.title
-                    );
-                    spawn_ffmpeg_input(&track.source_url, &[])?
-                } else {
-                    return Err(anyhow!("Failed to resolve stream for '{}': {err}", track.title));
+        } else {
+            self.voices.write().await.remove(&gid);
+            let _ = self.delete_player(&gid).await;
+            if let Some(state) = self.bot_state.read().await.clone() {
+                let mut music_map = state.music.write().await;
+                if let Some(entry) = music_map.get_mut(&gid) {
+                    entry.current = None;
+                    entry.is_playing = false;
+                    entry.is_paused = false;
+                    entry.voice_channel_name = None;
                 }
             }
         }
-    };
+    }
+}
 
-    let mut handler = handler_lock.lock().await;
-    let handle = handler.play_only_input(input);
-    let _ = handle.set_volume(volume_scalar);
+pub fn detect_platform(query_or_url: &str) -> &'static str {
+    let lower = query_or_url.to_lowercase();
+    if lower.contains("open.spotify.com") || lower.starts_with("spotify:") {
+        "Spotify"
+    } else if lower.contains("music.yandex") {
+        "Yandex Music"
+    } else if lower.contains("soundcloud.com") {
+        "SoundCloud"
+    } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
+        "YouTube"
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        "Direct Stream"
+    } else {
+        "YouTube Search"
+    }
+}
+
+fn normalize_spotify_url(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("spotify:track:") {
+        return format!("https://open.spotify.com/track/{rest}");
+    }
+    raw.to_string()
+}
+
+fn format_platform_name(raw: Option<&str>, fallback: &str) -> String {
+    match raw.unwrap_or("").to_ascii_lowercase().as_str() {
+        "youtube" | "ytmusic" => "YouTube".to_string(),
+        "soundcloud" => "SoundCloud".to_string(),
+        "spotify" => "Spotify".to_string(),
+        "yandexmusic" => "Yandex Music".to_string(),
+        "deezer" => "Deezer".to_string(),
+        "http" => "Direct Stream".to_string(),
+        "" => fallback.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn map_nodelink_track(
+    item: NodeLinkTrack,
+    fallback_title: &str,
+    fallback_platform: &str,
+    requested_by: &str,
+) -> MusicTrack {
+    MusicTrack {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: item
+            .info
+            .title
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_title.to_string()),
+        artist: item
+            .info
+            .author
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_platform.to_string()),
+        source_url: item
+            .info
+            .uri
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_title.to_string()),
+        source_platform: format_platform_name(item.info.source_name.as_deref(), fallback_platform),
+        duration_seconds: item.info.length.unwrap_or(0) / 1000,
+        requested_by: requested_by.to_string(),
+        encoded: Some(item.encoded),
+    }
+}
+
+fn extract_first_track(
+    resp: LoadTracksResponse,
+    fallback_title: &str,
+    fallback_platform: &str,
+    requested_by: &str,
+) -> std::result::Result<MusicTrack, String> {
+    match resp.load_type.as_str() {
+        "track" => {
+            let track: NodeLinkTrack = serde_json::from_value(resp.data)
+                .map_err(|e| format!("invalid track payload: {e}"))?;
+            Ok(map_nodelink_track(
+                track,
+                fallback_title,
+                fallback_platform,
+                requested_by,
+            ))
+        }
+        "search" => {
+            let list: Vec<NodeLinkTrack> = serde_json::from_value(resp.data)
+                .map_err(|e| format!("invalid search payload: {e}"))?;
+            let first = list
+                .into_iter()
+                .next()
+                .ok_or_else(|| "no matching tracks found".to_string())?;
+            Ok(map_nodelink_track(
+                first,
+                fallback_title,
+                fallback_platform,
+                requested_by,
+            ))
+        }
+        "playlist" => {
+            let playlist: NodeLinkPlaylistData = serde_json::from_value(resp.data)
+                .map_err(|e| format!("invalid playlist payload: {e}"))?;
+            let first = playlist
+                .tracks
+                .into_iter()
+                .next()
+                .ok_or_else(|| "playlist is empty".to_string())?;
+            Ok(map_nodelink_track(
+                first,
+                fallback_title,
+                fallback_platform,
+                requested_by,
+            ))
+        }
+        "empty" => Err("no matching tracks found".to_string()),
+        "error" => {
+            let msg = resp
+                .data
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("NodeLink failed to load track");
+            Err(msg.to_string())
+        }
+        other => Err(format!("unexpected NodeLink loadType: {other}")),
+    }
+}
+
+pub async fn resolve_track_metadata(
+    nodelink: &NodeLinkManager,
+    query: &str,
+    requested_by: &str,
+) -> Result<MusicTrack> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Введите название трека или ссылку."));
+    }
+
+    let normalized = normalize_spotify_url(trimmed);
+    let platform = detect_platform(&normalized);
+
+    if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        let resp = nodelink.load_tracks(&normalized).await?;
+        return extract_first_track(resp, &normalized, platform, requested_by)
+            .map_err(|err| anyhow!("Не удалось загрузить трек по ссылке: {err}"));
+    }
+
+    let search_prefixes = [
+        ("ytsearch", "YouTube"),
+        ("scsearch", "SoundCloud"),
+        ("ymsearch", "Yandex Music"),
+    ];
+
+    let mut last_err = String::from("no matching tracks found");
+    for (prefix, fallback_platform) in search_prefixes {
+        let identifier = format!("{prefix}:{normalized}");
+        match nodelink.load_tracks(&identifier).await {
+            Ok(resp) => {
+                match extract_first_track(resp, &normalized, fallback_platform, requested_by) {
+                    Ok(track) => {
+                        tracing::info!(
+                            "NodeLink resolved '{}' via {} ({})",
+                            track.title,
+                            track.source_platform,
+                            prefix
+                        );
+                        return Ok(track);
+                    }
+                    Err(err) => {
+                        tracing::warn!("NodeLink {prefix} lookup empty/failed: {err}");
+                        last_err = err;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("NodeLink {prefix} request error: {err}");
+                last_err = err.to_string();
+            }
+        }
+    }
+
+    Err(anyhow!("Не удалось найти трек: {last_err}"))
+}
+
+pub async fn ensure_voice_connection(
+    state: &BotState,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+) -> Result<()> {
     state
-        .track_handles
-        .write()
+        .nodelink
+        .ensure_voice_connection(guild_id, channel_id)
         .await
-        .insert(guild_id.to_string(), handle);
-
-    Ok(())
 }
 
 pub async fn start_playback(
-    ctx: &serenity::Context,
     state: &BotState,
     guild_id: GuildId,
     track: &MusicTrack,
 ) -> Result<()> {
-    let manager = songbird::get(ctx)
+    let volume = {
+        let music_map = state.music.read().await;
+        music_map
+            .get(&guild_id.to_string())
+            .map(|m| m.volume)
+            .unwrap_or(85)
+    };
+    state
+        .nodelink
+        .play_track(&guild_id.to_string(), track, volume)
         .await
-        .ok_or_else(|| anyhow!("Songbird voice client is not initialized"))?;
-    start_playback_with_manager(&manager, state, guild_id, track).await
 }

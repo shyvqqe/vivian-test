@@ -30,9 +30,8 @@ serenity = { version = "0.12", default-features = false, features = [
   "voice",
 ] }
 sha2 = "0.10"
-songbird = { version = "0.6", features = ["builtin-queue", "driver", "gateway", "rustls", "serenity"] }
-symphonia = { version = "0.5", features = ["all"] }
 tokio = { version = "1.40", features = ["full"] }
+tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

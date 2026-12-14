@@ -2,34 +2,45 @@ FROM rust:1-slim-bookworm AS rust-builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
-    cmake \
     pkg-config \
     libssl-dev \
-    libopus-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY rust-bot/Cargo.toml rust-bot/Cargo.lock* ./
 COPY rust-bot/src ./src
 RUN cargo build --release
 
-FROM denoland/deno:bin AS deno-bin
+FROM node:24-bookworm-slim AS nodelink-builder
+WORKDIR /opt/nodelink
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ca-certificates \
+    python3 \
+    make \
+    g++ \
+    curl \
+    unzip \
+    && git clone --depth 1 --branch v3.9.0 https://github.com/PerformanC/NodeLink.git . \
+    && npm install --omit=dev \
+    && curl -sSL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/xray.zip \
+    && unzip -o /tmp/xray.zip xray -d /usr/local/bin \
+    && chmod +x /usr/local/bin/xray \
+    && rm -rf /tmp/xray.zip /var/lib/apt/lists/*
 
 FROM debian:bookworm-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
-    libopus0 \
     ffmpeg \
-    python3 \
-    python3-pip \
-    && pip install --no-cache-dir --break-system-packages -U "yt-dlp[default]" \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=deno-bin /deno /usr/local/bin/deno
+COPY --from=nodelink-builder /usr/local/bin/node /usr/local/bin/node
+COPY --from=nodelink-builder /usr/local/bin/xray /usr/local/bin/xray
+COPY --from=nodelink-builder /opt/nodelink /opt/nodelink
 COPY --from=rust-builder /app/target/release/vivian-bot /usr/local/bin/vivian-bot
+COPY rust-bot/start.mjs /app/start.mjs
 RUN mkdir -p /app/data
 ENV DATA_DIR=/app/data
 ENV ENABLE_WEB=false
 ENV PORT=8080
-ENV YTDLP_BIN=yt-dlp
-ENV XDG_CACHE_HOME=/tmp/.cache
-CMD ["vivian-bot"]
+ENV NODELINK_URL=http://127.0.0.1:2333
+CMD ["/usr/local/bin/node", "/app/start.mjs"]

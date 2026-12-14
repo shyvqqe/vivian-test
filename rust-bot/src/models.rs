@@ -197,6 +197,8 @@ pub struct MusicTrack {
     pub source_platform: String,
     pub duration_seconds: u64,
     pub requested_by: String,
+    #[serde(default)]
+    pub encoded: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

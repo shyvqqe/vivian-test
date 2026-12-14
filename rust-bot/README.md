@@ -1,47 +1,26 @@
-# Vivian (`vivian.lat`) — Rust Discord Bot
+# Vivian (`vivian.lat`) — Rust Discord Bot + NodeLink
 
-Полноценный Discord-бот на **Rust** (Serenity + Poise + Songbird), работающий полностью внутри Discord без веб-сайта (`ENABLE_WEB=false` по умолчанию) и настроенный под деплой на **Fly.io**.
+Полноценный Discord-бот на **Rust** (Serenity + Poise + **NodeLink v3.9.0**), работающий внутри Discord (`ENABLE_WEB=false` по умолчанию) и настроенный под деплой на **Fly.io**.
 
 ## Музыка и команды в Discord (41 команда, `/` и `!`)
 
-- **Музыка (Songbird + `yt-dlp[default]` + Deno + `ffmpeg` + `libopus`)**:
-  - Поддержка текстового поиска на YouTube (например `/play green wet land`), прямых ссылок YouTube, SoundCloud, аудиопотоков, а также резолв треков Spotify и Яндекс.Музыки.
+- **Музыка (NodeLink v3.9.0, протокол Lavalink v4 + Discord DAVE E2EE)**:
+  - Поддержка поиска и прямых ссылок YouTube, SoundCloud, Spotify, Яндекс.Музыки и прямых аудиопотоков.
   - Команды: `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/seek`, `/volume`, `/loop_mode`, `/shuffle`, `/remove`, `/clear`, `/stay_247`, `/nowplaying`, `/queue`.
-- **Анти-рейд и модерация**:
-  - Автодетектор массовых входов за 15 секунд с выдачей карантинной роли (`jail_role_id`) и авто-снятием по таймеру.
-  - Авто-роли при входе, фильтры ссылок/доменов, анти-флуд, тихие часы (`quiet_hours`), освобождение стаффа.
-  - Команды: `/warn`, `/warnings`, `/jail`, `/unjail`, `/mute`, `/unmute`, `/kick`, `/ban`, `/purge`, `/lockdown`, `/unlock`, `/logs`.
-- **Настройка и управление прямо в Discord**:
-  - `/setup` — назначение каналов приветствия, аудит-логов, повышений уровня, а также ролей `jail_role`, `auto_role`, `staff_role`.
-  - `/config` — включение/отключение модулей, порога анти-рейда, длительности карантина, валюты, ежедневной награды и блокировки доменов.
-  - `/serverinfo`, `/help` — статистика сервера и список всех команд.
-- **Сообщество, экономика и AI**:
-  - Начисление XP с кулдауном, уровни и объявления о повышении.
-  - Команды: `/profile`, `/daily`, `/balance`, `/pay`, `/leaderboard`, `/set_profile`, `/wall_post`, `/friend`, `/marry`, `/divorce`, `/ask` (Gemini при наличии `GEMINI_API_KEY`).
+- **Анти-рейд, модерация, экономика, профили и AI**:
+  - Команды: `/warn`, `/warnings`, `/jail`, `/unjail`, `/mute`, `/unmute`, `/kick`, `/ban`, `/purge`, `/lockdown`, `/unlock`, `/logs`, `/setup`, `/config`, `/serverinfo`, `/help`, `/profile`, `/daily`, `/balance`, `/pay`, `/leaderboard`, `/set_profile`, `/wall_post`, `/friend`, `/marry`, `/divorce`, `/ask`.
 
 ## Деплой на Fly.io
 
-В корне репозитория находится `fly.toml` для приложения `vivian-test`, который собирает `rust-bot/Dockerfile` как фоновый Discord-воркер (1 GB RAM, `deno` + `yt-dlp[default]` + `ffmpeg` + `libopus0`).
-
-1. Задайте секрет токена бота на Fly.io:
+1. Задайте токен бота:
    ```bash
-   fly secrets set DISCORD_TOKEN="ваш_токен_бота" -a vivian-test
+   fly secrets set DISCORD_TOKEN="ваш_токен_бота" -a vivian-test-4dmsjw
    ```
-2. Для обхода проверки YouTube («Sign in to confirm you're not a bot») на облачном IP экспортируйте cookies YouTube в файл `cookies.txt` (из чистого браузера/аккаунта) и сохраните в секреты Fly.io:
+2. При необходимости проксировать YouTube через ваш VPN (`trojan://...`, `vless://...`, `socks5://...` или `http://...`):
    ```bash
-   fly secrets set YTDLP_COOKIES_B64="$(base64 -w0 cookies.txt)" -a vivian-test
+   fly secrets set VPN_PROXY_URI="trojan://..." -a vivian-test-4dmsjw
    ```
-3. Отправьте изменения в `main` и запустите деплой:
+3. Запустите деплой:
    ```bash
-   fly deploy -a vivian-test
-   ```
-
-## Локальный запуск
-
-1. Установите Rust (`rustup`), `ffmpeg`, `deno`, `libopus` и `yt-dlp[default]`.
-2. Перейдите в `rust-bot`, скопируйте `.env.example` в `.env` и укажите `DISCORD_TOKEN`.
-3. Запустите:
-   ```bash
-   cd rust-bot
-   cargo run --release
+   fly deploy -a vivian-test-4dmsjw --ha=false
    ```

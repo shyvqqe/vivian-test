@@ -10,8 +10,8 @@ kill_timeout = "5s"
   DATA_DIR = "/app/data"
   ENABLE_WEB = "false"
   PORT = "8080"
-  YTDLP_BIN = "yt-dlp"
-  RUST_LOG = "info,vivian_bot=info,songbird=info"
+  NODELINK_URL = "http://127.0.0.1:2333"
+  RUST_LOG = "info,vivian_bot=info"
 
 [[vm]]
   cpu_kind = "shared"

@@ -14,7 +14,8 @@ pub struct AppConfig {
     pub session_secret: Vec<u8>,
     pub frontend_dist_dir: PathBuf,
     pub data_dir: PathBuf,
-    pub ytdlp_bin: String,
+    pub nodelink_url: String,
+    pub nodelink_password: String,
     pub gemini_api_key: Option<String>,
 }
 
@@ -45,7 +46,12 @@ impl AppConfig {
         );
         let data_dir =
             PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
-        let ytdlp_bin = env::var("YTDLP_BIN").unwrap_or_else(|_| "yt-dlp".to_string());
+        let nodelink_url = env::var("NODELINK_URL")
+            .or_else(|_| env::var("LAVALINK_URL"))
+            .unwrap_or_else(|_| "http://127.0.0.1:2333".to_string());
+        let nodelink_password = env::var("NODELINK_PASSWORD")
+            .or_else(|_| env::var("LAVALINK_PASSWORD"))
+            .unwrap_or_else(|_| "vivian-nodelink-local".to_string());
         let gemini_api_key = env::var("GEMINI_API_KEY")
             .ok()
             .map(|v| v.trim().to_string())
@@ -62,7 +68,8 @@ impl AppConfig {
             session_secret: secret_str.into_bytes(),
             frontend_dist_dir,
             data_dir,
-            ytdlp_bin,
+            nodelink_url,
+            nodelink_password,
             gemini_api_key,
         })
     }

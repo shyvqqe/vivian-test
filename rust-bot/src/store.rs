@@ -1,11 +1,10 @@
 use crate::models::{
     AuditLogEntry, GuildDataStore, GuildSettings, MemberRecord, MusicState, PersistentDatabase,
 };
+use crate::music::NodeLinkManager;
 use anyhow::Result;
 use chrono::Utc;
 use poise::serenity_prelude::{Cache, Http};
-use songbird::tracks::TrackHandle;
-use songbird::Songbird;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,18 +15,17 @@ use tokio::sync::RwLock;
 pub struct BotState {
     pub db: Arc<RwLock<PersistentDatabase>>,
     pub music: Arc<RwLock<HashMap<String, MusicState>>>,
-    pub track_handles: Arc<RwLock<HashMap<String, TrackHandle>>>,
     pub join_windows: Arc<RwLock<HashMap<String, VecDeque<i64>>>>,
     pub msg_dedup: Arc<RwLock<HashMap<String, VecDeque<(i64, String)>>>>,
     pub data_file: PathBuf,
     pub http_client: reqwest::Client,
     pub serenity_http: Arc<RwLock<Option<Arc<Http>>>>,
     pub serenity_cache: Arc<RwLock<Option<Arc<Cache>>>>,
-    pub songbird: Arc<RwLock<Option<Arc<Songbird>>>>,
+    pub nodelink: Arc<NodeLinkManager>,
 }
 
 impl BotState {
-    pub async fn load(data_dir: &PathBuf) -> Result<Self> {
+    pub async fn load(data_dir: &PathBuf, nodelink: Arc<NodeLinkManager>) -> Result<Self> {
         fs::create_dir_all(data_dir).await?;
         let data_file = data_dir.join("vivian_state.json");
         let db = if data_file.exists() {
@@ -40,26 +38,19 @@ impl BotState {
         Ok(Self {
             db: Arc::new(RwLock::new(db)),
             music: Arc::new(RwLock::new(HashMap::new())),
-            track_handles: Arc::new(RwLock::new(HashMap::new())),
             join_windows: Arc::new(RwLock::new(HashMap::new())),
             msg_dedup: Arc::new(RwLock::new(HashMap::new())),
             data_file,
             http_client: reqwest::Client::new(),
             serenity_http: Arc::new(RwLock::new(None)),
             serenity_cache: Arc::new(RwLock::new(None)),
-            songbird: Arc::new(RwLock::new(None)),
+            nodelink,
         })
     }
 
-    pub async fn attach_discord_handles(
-        &self,
-        http: Arc<Http>,
-        cache: Arc<Cache>,
-        songbird: Option<Arc<Songbird>>,
-    ) {
+    pub async fn attach_discord_handles(&self, http: Arc<Http>, cache: Arc<Cache>) {
         *self.serenity_http.write().await = Some(http);
         *self.serenity_cache.write().await = Some(cache);
-        *self.songbird.write().await = songbird;
     }
 
     pub async fn persist(&self) -> Result<()> {

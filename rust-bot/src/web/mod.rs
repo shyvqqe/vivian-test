@@ -3,7 +3,7 @@ use crate::models::{
     DiscordChannelStub, DiscordRoleStub, GuildSettings, LoopMode, MemberRecord, MemberStub,
     MusicState, MusicTrack, WallPost, MAX_SETTINGS_PATCH_KEYS,
 };
-use crate::music::{detect_platform, resolve_track_metadata, start_playback_with_manager};
+use crate::music::{detect_platform, resolve_track_metadata, start_playback};
 use crate::store::BotState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -673,61 +673,52 @@ async fn api_music_action(
                 }
                 entry.is_paused
             };
-            if let Some(handle) = state.bot.track_handles.read().await.get(&guild_id) {
-                if paused {
-                    let _ = handle.pause();
-                } else {
-                    let _ = handle.play();
-                }
-            }
+            let _ = state.bot.nodelink.set_paused(&guild_id, paused).await;
         }
         "skip" => {
-            if let Some(handle) = state.bot.track_handles.write().await.remove(&guild_id) {
-                let _ = handle.stop();
-            } else {
-                let next_track = {
-                    let mut map = state.bot.music.write().await;
-                    let entry = map
-                        .entry(guild_id.clone())
-                        .or_insert_with(|| MusicState::empty(&guild_id));
-                    if entry.loop_mode == LoopMode::Queue {
-                        if let Some(curr) = entry.current.take() {
-                            entry.queue.push(curr);
-                        }
-                    }
-                    let next = if entry.queue.is_empty() {
-                        None
-                    } else {
-                        Some(entry.queue.remove(0))
-                    };
-                    entry.current = next.clone();
-                    entry.is_playing = entry.current.is_some();
-                    entry.is_paused = false;
-                    next
-                };
-                if let (Some(track), Some(gid)) = (next_track, discord_gid) {
-                    if let Some(manager) = state.bot.songbird.read().await.clone() {
-                        let _ =
-                            start_playback_with_manager(&manager, &state.bot, gid, &track).await;
+            let (next_track, volume, should_leave) = {
+                let mut map = state.bot.music.write().await;
+                let entry = map
+                    .entry(guild_id.clone())
+                    .or_insert_with(|| MusicState::empty(&guild_id));
+                if entry.loop_mode == LoopMode::Queue {
+                    if let Some(curr) = entry.current.take() {
+                        entry.queue.push(curr);
                     }
                 }
+                let next = if entry.queue.is_empty() {
+                    None
+                } else {
+                    Some(entry.queue.remove(0))
+                };
+                entry.current = next.clone();
+                entry.is_playing = entry.current.is_some();
+                entry.is_paused = false;
+                let leave = entry.current.is_none() && !entry.stay_247;
+                if leave {
+                    entry.voice_channel_name = None;
+                }
+                (next, entry.volume, leave)
+            };
+            if let Some(track) = next_track {
+                let _ = state.bot.nodelink.play_track(&guild_id, &track, volume).await;
+            } else if should_leave {
+                if let Some(gid) = discord_gid {
+                    let _ = state.bot.nodelink.leave_voice(gid).await;
+                }
+            } else {
+                let _ = state.bot.nodelink.stop_track(&guild_id).await;
             }
         }
         "stop" => {
-            state.bot.track_handles.write().await.remove(&guild_id);
             state
                 .bot
                 .music
                 .write()
                 .await
                 .insert(guild_id.clone(), MusicState::empty(&guild_id));
-            if let (Some(gid), Some(manager)) = (discord_gid, state.bot.songbird.read().await.clone())
-            {
-                if let Some(lock) = manager.get(gid) {
-                    let mut handler = lock.lock().await;
-                    handler.stop();
-                }
-                let _ = manager.remove(gid).await;
+            if let Some(gid) = discord_gid {
+                let _ = state.bot.nodelink.leave_voice(gid).await;
             }
         }
         "shuffle" => {
@@ -767,9 +758,7 @@ async fn api_music_action(
                     .or_insert_with(|| MusicState::empty(&guild_id));
                 entry.volume = vol_u8;
             }
-            if let Some(handle) = state.bot.track_handles.read().await.get(&guild_id) {
-                let _ = handle.set_volume(f32::from(vol_u8) / 100.0);
-            }
+            let _ = state.bot.nodelink.set_volume(&guild_id, vol_u8).await;
         }
         "set_loop" => {
             if let Some(mode) = body.loop_mode {
@@ -790,8 +779,7 @@ async fn api_music_action(
                     .into_response();
             }
             let track = resolve_track_metadata(
-                &state.bot.http_client,
-                &state.config.ytdlp_bin,
+                &state.bot.nodelink,
                 &raw_query,
                 &session.display_name,
             )
@@ -804,6 +792,7 @@ async fn api_music_action(
                 source_platform: detect_platform(&raw_query).to_string(),
                 duration_seconds: 180,
                 requested_by: session.display_name.clone(),
+                encoded: None,
             });
 
             let started_now = {
@@ -822,12 +811,9 @@ async fn api_music_action(
                 }
             };
             if started_now {
-                if let (Some(gid), Some(manager)) =
-                    (discord_gid, state.bot.songbird.read().await.clone())
-                {
-                    if manager.get(gid).is_some() {
-                        let _ =
-                            start_playback_with_manager(&manager, &state.bot, gid, &track).await;
+                if let Some(gid) = discord_gid {
+                    if state.bot.nodelink.is_connected_in_guild(&guild_id).await {
+                        let _ = start_playback(&state.bot, gid, &track).await;
                     }
                 }
             }

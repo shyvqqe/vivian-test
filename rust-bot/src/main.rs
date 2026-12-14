@@ -8,8 +8,8 @@ mod web;
 
 use commands::CommandData;
 use config::AppConfig;
-use poise::serenity_prelude::{self as serenity, FullEvent, GatewayIntents};
-use songbird::SerenityInit;
+use poise::serenity_prelude::{self as serenity, FullEvent, GatewayIntents, VoiceGatewayManager};
+use std::sync::Arc;
 use store::BotState;
 use tracing_subscriber::EnvFilter;
 
@@ -23,9 +23,15 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = AppConfig::from_env()?;
-    music::init_ytdlp_runtime(&config.ytdlp_bin);
-    music::spawn_ytdlp_warmup(config.ytdlp_bin.clone());
-    let state = BotState::load(&config.data_dir).await?;
+    let http_client = reqwest::Client::new();
+    let nodelink = music::NodeLinkManager::new(
+        config.nodelink_url.clone(),
+        config.nodelink_password.clone(),
+        http_client,
+    );
+    let state = BotState::load(&config.data_dir, nodelink.clone()).await?;
+    nodelink.attach_bot_state(state.clone()).await;
+    nodelink.spawn_ws_loop();
 
     let listener = tokio::net::TcpListener::bind(&config.web_bind_addr).await?;
     if config.enable_web {
@@ -115,9 +121,8 @@ async fn main() -> anyhow::Result<()> {
                     match event {
                         FullEvent::Ready { data_about_bot, .. } => {
                             tracing::info!("Vivian online as {}", data_about_bot.user.name);
-                            let sb = songbird::get(ctx).await;
                             data.state
-                                .attach_discord_handles(ctx.http.clone(), ctx.cache.clone(), sb)
+                                .attach_discord_handles(ctx.http.clone(), ctx.cache.clone())
                                 .await;
                             services::spawn_background_tasks(ctx.clone(), data.state.clone());
                         }
@@ -151,9 +156,10 @@ async fn main() -> anyhow::Result<()> {
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILDS;
 
+    let voice_manager: Arc<dyn VoiceGatewayManager> = nodelink;
     let mut client = serenity::ClientBuilder::new(&config.discord_token, intents)
         .framework(framework)
-        .register_songbird()
+        .voice_manager_arc(voice_manager)
         .await?;
 
     client.start().await?;
