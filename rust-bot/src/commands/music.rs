@@ -15,7 +15,7 @@ fn format_duration(seconds: u64) -> String {
     format!("{mins}:{secs:02}")
 }
 
-#[doc = "Play a track or URL (YouTube, SoundCloud, Spotify, Yandex Music)"]
+#[doc = "Play a track or URL (YouTube, SoundCloud, Spotify, VK Music, Yandex Music)"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn play(
     ctx: Context<'_>,

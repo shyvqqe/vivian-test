@@ -1,6 +1,6 @@
 use crate::models::{
-    AuditLogEntry, GuildDataStore, GuildSettings, MemberRecord, MusicState, PersistentDatabase,
-    ThreatRecord,
+    AuditLogEntry, BackupSnapshot, BackupSummary, GuildDataStore, GuildSettings, MemberRecord,
+    MusicState, PersistentDatabase, ThreatRecord,
 };
 use crate::music::NodeLinkManager;
 use anyhow::Result;
@@ -69,6 +69,14 @@ impl BotState {
                      summary TEXT NOT NULL,
                      sources_json TEXT NOT NULL,
                      updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS server_backups (
+                     backup_id TEXT PRIMARY KEY,
+                     guild_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     creator_name TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     created_at TEXT NOT NULL
                  );",
             )?;
 
@@ -316,6 +324,151 @@ impl BotState {
         })
         .await
         .unwrap_or_default()
+    }
+
+    pub async fn save_guild_backup(
+        &self,
+        guild_id: &str,
+        name: &str,
+        creator_name: &str,
+        snapshot: &BackupSnapshot,
+    ) -> Result<BackupSummary> {
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let backup_id = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect::<String>();
+        let gid = guild_id.to_string();
+        let bname = name.to_string();
+        let cname = creator_name.to_string();
+        let now_str = Utc::now().to_rfc3339();
+        let role_count = snapshot.roles.len();
+        let channel_count = snapshot.categories.len() + snapshot.channels.len();
+        let payload = serde_json::to_string(snapshot)?;
+        let bid_clone = backup_id.clone();
+        let gid_clone = gid.clone();
+        let bname_clone = bname.clone();
+        let cname_clone = cname.clone();
+        let created_clone = now_str.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = conn_arc
+                .lock()
+                .map_err(|_| anyhow::anyhow!("SQLite mutex poisoned"))?;
+            conn.execute(
+                "INSERT INTO server_backups (backup_id, guild_id, name, creator_name, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![bid_clone, gid_clone, bname_clone, cname_clone, payload, created_clone],
+            )?;
+            Ok(())
+        })
+        .await??;
+
+        Ok(BackupSummary {
+            backup_id,
+            guild_id: gid,
+            name: bname,
+            creator_name: cname,
+            created_at: now_str,
+            role_count,
+            channel_count,
+        })
+    }
+
+    pub async fn list_guild_backups(&self, guild_id: &str) -> Vec<BackupSummary> {
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let gid = guild_id.to_string();
+        tokio::task::spawn_blocking(move || -> Vec<BackupSummary> {
+            let Ok(conn) = conn_arc.lock() else {
+                return Vec::new();
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT backup_id, guild_id, name, creator_name, payload, created_at
+                 FROM server_backups WHERE guild_id = ?1 ORDER BY created_at DESC LIMIT 25",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![gid], |r| {
+                let payload_raw: String = r.get(4)?;
+                let snap: Option<BackupSnapshot> = serde_json::from_str(&payload_raw).ok();
+                let (role_count, channel_count) = snap
+                    .map(|s| (s.roles.len(), s.categories.len() + s.channels.len()))
+                    .unwrap_or((0, 0));
+                Ok(BackupSummary {
+                    backup_id: r.get(0)?,
+                    guild_id: r.get(1)?,
+                    name: r.get(2)?,
+                    creator_name: r.get(3)?,
+                    created_at: r.get(5)?,
+                    role_count,
+                    channel_count,
+                })
+            }) else {
+                return Vec::new();
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub async fn get_guild_backup(
+        &self,
+        guild_id: &str,
+        backup_id: &str,
+    ) -> Option<(BackupSummary, BackupSnapshot)> {
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let gid = guild_id.to_string();
+        let bid = backup_id.trim().to_string();
+        tokio::task::spawn_blocking(move || -> Option<(BackupSummary, BackupSnapshot)> {
+            let conn = conn_arc.lock().ok()?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT backup_id, guild_id, name, creator_name, payload, created_at
+                     FROM server_backups WHERE guild_id = ?1 AND backup_id = ?2 LIMIT 1",
+                )
+                .ok()?;
+            stmt.query_row(params![gid, bid], |r| {
+                let payload_raw: String = r.get(4)?;
+                let snap = serde_json::from_str::<BackupSnapshot>(&payload_raw)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let summary = BackupSummary {
+                    backup_id: r.get(0)?,
+                    guild_id: r.get(1)?,
+                    name: r.get(2)?,
+                    creator_name: r.get(3)?,
+                    created_at: r.get(5)?,
+                    role_count: snap.roles.len(),
+                    channel_count: snap.categories.len() + snap.channels.len(),
+                };
+                Ok((summary, snap))
+            })
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub async fn delete_guild_backup(&self, guild_id: &str, backup_id: &str) -> bool {
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let gid = guild_id.to_string();
+        let bid = backup_id.trim().to_string();
+        tokio::task::spawn_blocking(move || -> bool {
+            let Ok(conn) = conn_arc.lock() else {
+                return false;
+            };
+            conn.execute(
+                "DELETE FROM server_backups WHERE guild_id = ?1 AND backup_id = ?2",
+                params![gid, bid],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub async fn get_or_init_guild_settings(&self, guild_id: &str) -> GuildSettings {

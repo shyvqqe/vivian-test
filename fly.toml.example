@@ -8,10 +8,18 @@ kill_timeout = "5s"
 
 [env]
   DATA_DIR = "/app/data"
-  ENABLE_WEB = "false"
+  FRONTEND_DIST_DIR = "/app/dist"
+  ENABLE_WEB = "true"
   PORT = "8080"
   NODELINK_URL = "http://127.0.0.1:2333"
   RUST_LOG = "info,vivian_bot=info"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
 
 [[mounts]]
   source = "vivian_data"

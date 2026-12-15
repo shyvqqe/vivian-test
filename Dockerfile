@@ -9,6 +9,14 @@ COPY rust-bot/Cargo.toml rust-bot/Cargo.lock* ./
 COPY rust-bot/src ./src
 RUN cargo build --release
 
+FROM node:24-bookworm-slim AS web-builder
+WORKDIR /web
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+COPY index.html vite.config.ts tsconfig.json ./
+COPY src ./src
+RUN npm run build
+
 FROM node:24-bookworm-slim AS nodelink-builder
 WORKDIR /opt/nodelink
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -41,10 +49,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=nodelink-builder /usr/local/bin/xray /usr/local/bin/xray
 COPY --from=nodelink-builder /opt/nodelink /opt/nodelink
 COPY --from=rust-builder /app/target/release/vivian-bot /usr/local/bin/vivian-bot
+COPY --from=web-builder /web/dist /app/dist
 COPY rust-bot/start.mjs /app/start.mjs
 RUN mkdir -p /app/data /tmp/vivian_tts
 ENV DATA_DIR=/app/data
-ENV ENABLE_WEB=false
+ENV FRONTEND_DIST_DIR=/app/dist
+ENV ENABLE_WEB=true
 ENV PORT=8080
 ENV NODELINK_URL=http://127.0.0.1:2333
 CMD ["/usr/local/bin/node", "/app/start.mjs"]

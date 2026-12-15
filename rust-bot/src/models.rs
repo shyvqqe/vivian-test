@@ -44,6 +44,8 @@ pub struct GuildSettings {
     pub virustotal_enabled: bool,
     pub nukeguard_enabled: bool,
     pub antiraid_join_threshold: i64,
+    pub moderate_newcomer_days: i64,
+    pub moderate_newcomer_action: String,
     pub jail_role_id: Option<String>,
     pub jail_duration_minutes: i64,
     pub currency_name: String,
@@ -77,6 +79,8 @@ impl Default for GuildSettings {
             virustotal_enabled: true,
             nukeguard_enabled: true,
             antiraid_join_threshold: 8,
+            moderate_newcomer_days: 0,
+            moderate_newcomer_action: "jail".to_string(),
             jail_role_id: None,
             jail_duration_minutes: 30,
             currency_name: "Stardust".to_string(),
@@ -88,6 +92,47 @@ impl Default for GuildSettings {
             blocked_domains: vec!["bit.ly".to_string(), "tinyurl.com".to_string()],
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupRole {
+    pub name: String,
+    pub colour: u32,
+    pub hoist: bool,
+    pub mentionable: bool,
+    pub permissions: u64,
+    pub position: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupChannel {
+    pub name: String,
+    pub kind: String,
+    pub parent_name: Option<String>,
+    pub topic: Option<String>,
+    pub nsfw: bool,
+    pub rate_limit_per_user: Option<u16>,
+    pub position: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupSnapshot {
+    pub guild_name: String,
+    pub roles: Vec<BackupRole>,
+    pub categories: Vec<BackupChannel>,
+    pub channels: Vec<BackupChannel>,
+    pub settings: GuildSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupSummary {
+    pub backup_id: String,
+    pub guild_id: String,
+    pub name: String,
+    pub creator_name: String,
+    pub created_at: String,
+    pub role_count: usize,
+    pub channel_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

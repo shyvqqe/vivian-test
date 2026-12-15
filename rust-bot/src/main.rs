@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
                 commands::admin::logs(),
                 commands::admin::serverinfo(),
                 commands::admin::help(),
+                commands::backup::backup(),
                 commands::music::play(),
                 commands::music::voice(),
                 commands::music::pause(),

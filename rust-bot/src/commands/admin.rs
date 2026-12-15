@@ -44,6 +44,29 @@ impl ToggleSetting {
     }
 }
 
+#[derive(Debug, poise::ChoiceParameter)]
+pub enum NewcomerAction {
+    #[name = "log"]
+    Log,
+    #[name = "jail"]
+    Jail,
+    #[name = "kick"]
+    Kick,
+    #[name = "ban"]
+    Ban,
+}
+
+impl NewcomerAction {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Jail => "jail",
+            Self::Kick => "kick",
+            Self::Ban => "ban",
+        }
+    }
+}
+
 #[doc = "Configure core channels and roles for Vivian directly in Discord"]
 #[poise::command(
     slash_command,
@@ -142,6 +165,8 @@ pub async fn config(
     #[description = "Module to toggle"] module: Option<ToggleSetting>,
     #[description = "Enable or disable the chosen module"] enabled: Option<bool>,
     #[description = "Anti-raid join threshold per 15s"] antiraid_threshold: Option<i64>,
+    #[description = "Minimum Discord account age in days (0 = disabled)"] newcomer_days: Option<i64>,
+    #[description = "Action for newcomer accounts below minimum age"] newcomer_action: Option<NewcomerAction>,
     #[description = "Default jail duration in minutes"] jail_minutes: Option<i64>,
     #[description = "Daily reward amount"] daily_reward: Option<i64>,
     #[description = "Server currency name"] currency_name: Option<String>,
@@ -188,6 +213,17 @@ pub async fn config(
         if let Some(th) = antiraid_threshold {
             s.antiraid_join_threshold = th.clamp(2, 100);
             changes.push(format!("antiraid_join_threshold = {}", s.antiraid_join_threshold));
+        }
+        if let Some(days) = newcomer_days {
+            s.moderate_newcomer_days = days.clamp(0, 3650);
+            changes.push(format!("moderate_newcomer_days = {}d", s.moderate_newcomer_days));
+        }
+        if let Some(act) = newcomer_action {
+            s.moderate_newcomer_action = act.as_str().to_string();
+            changes.push(format!(
+                "moderate_newcomer_action = {}",
+                s.moderate_newcomer_action
+            ));
         }
         if let Some(mins) = jail_minutes {
             s.jail_duration_minutes = mins.clamp(1, 43_200);
@@ -255,9 +291,15 @@ pub async fn config(
         .field(
             "Guard, VirusTotal & Anti-Nuke",
             format!(
-                "Anti-raid: **{}** ({}/15s) · Links: **{}** · Spam: **{}** · VirusTotal: **{}** · Anti-Nuke: **{}** · Jail: **{}m**",
+                "Anti-raid: **{}** ({}/15s) · Newcomer filter: **{}** ({}) · Links: **{}** · Spam: **{}** · VirusTotal: **{}** · Anti-Nuke: **{}** · Jail: **{}m**",
                 if settings.moderate_antiraid_enabled { "On" } else { "Off" },
                 settings.antiraid_join_threshold,
+                if settings.moderate_newcomer_days > 0 {
+                    format!("{}d", settings.moderate_newcomer_days)
+                } else {
+                    "Off".to_string()
+                },
+                settings.moderate_newcomer_action,
                 if settings.moderate_links_enabled { "On" } else { "Off" },
                 if settings.moderate_spam_enabled { "On" } else { "Off" },
                 if settings.virustotal_enabled { "On" } else { "Off" },
@@ -363,7 +405,7 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
     let embed = CreateEmbed::new()
         .title("Vivian Bot Commands")
         .field(
-            "Music & Voice (YouTube, Spotify, Yandex, SoundCloud, TTS)",
+            "Music & Voice (YouTube, Spotify, VK Music, Yandex, SoundCloud, TTS)",
             "`/play`, `/voice`, `/pause`, `/resume`, `/skip`, `/stop`, `/seek`, `/volume`, `/loop_mode`, `/shuffle`, `/remove`, `/clear`, `/stay_247`, `/nowplaying`, `/queue`",
             false,
         )
@@ -383,8 +425,8 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
             false,
         )
         .field(
-            "Server Configuration",
-            "`/setup`, `/config`, `/serverinfo`",
+            "Server Backups & Configuration",
+            "`/backup save|list|restore|template|delete`, `/setup`, `/config`, `/serverinfo`",
             false,
         )
         .color(EMBED_ACCENT);

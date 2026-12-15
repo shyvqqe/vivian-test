@@ -72,6 +72,15 @@ export function formatDuration(totalSeconds: number): string {
 export function detectMusicPlatform(queryOrUrl: string): string {
   const lower = queryOrUrl.trim().toLowerCase();
   if (lower.includes('open.spotify.com') || lower.startsWith('spotify:')) return 'Spotify';
+  if (
+    lower.includes('vk.com/audio') ||
+    lower.includes('vk.com/music') ||
+    lower.includes('m.vk.com/') ||
+    lower.startsWith('vk:') ||
+    lower.startsWith('vkm:')
+  ) {
+    return 'VK Music';
+  }
   if (lower.includes('music.yandex')) return 'Yandex Music';
   if (lower.includes('soundcloud.com')) return 'SoundCloud';
   if (lower.includes('youtube.com') || lower.includes('youtu.be')) return 'YouTube';

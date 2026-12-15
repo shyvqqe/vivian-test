@@ -147,3 +147,14 @@ export interface AuditLogEntry {
   reason: string;
   created_at: string;
 }
+
+export interface PublicOverview {
+  oauth_configured: boolean;
+  redirect_uri: string;
+  guilds_count: number;
+  tracked_members: number;
+  total_messages: number;
+  total_commands: number;
+  public_profiles_count: number;
+  active_music_sessions: number;
+}

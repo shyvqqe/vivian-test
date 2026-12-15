@@ -601,6 +601,14 @@ pub fn detect_platform(query_or_url: &str) -> &'static str {
     let lower = query_or_url.to_lowercase();
     if lower.contains("open.spotify.com") || lower.starts_with("spotify:") {
         "Spotify"
+    } else if lower.contains("vk.com/audio")
+        || lower.contains("vk.com/music")
+        || lower.contains("m.vk.com/")
+        || lower.starts_with("vk:")
+        || lower.starts_with("vkm:")
+        || lower.starts_with("vkmsearch:")
+    {
+        "VK Music"
     } else if lower.contains("music.yandex") {
         "Yandex Music"
     } else if lower.contains("soundcloud.com") {
@@ -627,10 +635,75 @@ fn format_platform_name(raw: Option<&str>, fallback: &str) -> String {
         "soundcloud" => "SoundCloud".to_string(),
         "spotify" => "Spotify".to_string(),
         "yandexmusic" => "Yandex Music".to_string(),
+        "vkmusic" | "vk" => "VK Music".to_string(),
         "deezer" => "Deezer".to_string(),
         "http" => "Direct Stream".to_string(),
         "" => fallback.to_string(),
         other => other.to_string(),
+    }
+}
+
+fn extract_html_meta_content(html: &str, needle: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let idx = lower.find(&needle.to_lowercase())?;
+    let slice = &html[idx..];
+    let content_key = slice.to_lowercase().find("content=")?;
+    let after = &slice[content_key + 8..];
+    let quote = after.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find(quote)?;
+    let raw = inner[..end].trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(
+            raw.replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace(" | VK", "")
+                .replace(" — слушать онлайн бесплатно", "")
+                .trim()
+                .to_string(),
+        )
+    }
+}
+
+async fn extract_vk_fallback_query(http: &reqwest::Client, vk_url: &str) -> Option<String> {
+    let resp = http
+        .get(vk_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    let html = resp.text().await.ok()?;
+    if let Some(og_title) = extract_html_meta_content(&html, "property=\"og:title\"")
+        .or_else(|| extract_html_meta_content(&html, "property='og:title'"))
+    {
+        let lower = og_title.to_lowercase();
+        if !lower.contains("вконтакте") && !lower.contains("vk") && og_title.len() >= 3 {
+            return Some(og_title);
+        }
+    }
+    let lower = html.to_lowercase();
+    let start = lower.find("<title>")? + 7;
+    let end = lower[start..].find("</title>")?;
+    let title = html[start..start + end]
+        .replace("&amp;", "&")
+        .replace(" | ВКонтакте", "")
+        .replace(" | VK", "")
+        .trim()
+        .to_string();
+    if title.is_empty() || title.to_lowercase() == "вконтакте" || title.to_lowercase() == "vk" {
+        None
+    } else {
+        Some(title)
     }
 }
 
@@ -723,37 +796,18 @@ fn extract_first_track(
     }
 }
 
-pub async fn resolve_track_metadata(
+async fn search_nodelink_prefixes(
     nodelink: &NodeLinkManager,
     query: &str,
     requested_by: &str,
+    prefixes: &[(&str, &str)],
 ) -> Result<MusicTrack> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("Введите название трека или ссылку."));
-    }
-
-    let normalized = normalize_spotify_url(trimmed);
-    let platform = detect_platform(&normalized);
-
-    if normalized.starts_with("http://") || normalized.starts_with("https://") {
-        let resp = nodelink.load_tracks(&normalized).await?;
-        return extract_first_track(resp, &normalized, platform, requested_by)
-            .map_err(|err| anyhow!("Не удалось загрузить трек по ссылке: {err}"));
-    }
-
-    let search_prefixes = [
-        ("ytsearch", "YouTube"),
-        ("scsearch", "SoundCloud"),
-        ("ymsearch", "Yandex Music"),
-    ];
-
     let mut last_err = String::from("no matching tracks found");
-    for (prefix, fallback_platform) in search_prefixes {
-        let identifier = format!("{prefix}:{normalized}");
+    for &(prefix, fallback_platform) in prefixes {
+        let identifier = format!("{prefix}:{query}");
         match nodelink.load_tracks(&identifier).await {
             Ok(resp) => {
-                match extract_first_track(resp, &normalized, fallback_platform, requested_by) {
+                match extract_first_track(resp, query, fallback_platform, requested_by) {
                     Ok(track) => {
                         tracing::info!(
                             "NodeLink resolved '{}' via {} ({})",
@@ -775,8 +829,108 @@ pub async fn resolve_track_metadata(
             }
         }
     }
-
     Err(anyhow!("Не удалось найти трек: {last_err}"))
+}
+
+pub async fn resolve_track_metadata(
+    nodelink: &NodeLinkManager,
+    query: &str,
+    requested_by: &str,
+) -> Result<MusicTrack> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Введите название трека или ссылку."));
+    }
+
+    let normalized = normalize_spotify_url(trimmed);
+    let platform = detect_platform(&normalized);
+
+    if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        match nodelink.load_tracks(&normalized).await {
+            Ok(resp) => {
+                match extract_first_track(resp, &normalized, platform, requested_by) {
+                    Ok(track) => return Ok(track),
+                    Err(err) => {
+                        if platform == "VK Music" {
+                            if let Some(fallback_q) = extract_vk_fallback_query(&nodelink.http, &normalized).await {
+                                if let Ok(mut track) = search_nodelink_prefixes(
+                                    nodelink,
+                                    &fallback_q,
+                                    requested_by,
+                                    &[("ymsearch", "Yandex Music"), ("ytsearch", "YouTube"), ("scsearch", "SoundCloud")],
+                                )
+                                .await
+                                {
+                                    track.source_platform = "VK Music".to_string();
+                                    return Ok(track);
+                                }
+                            }
+                        }
+                        return Err(anyhow!("Не удалось загрузить трек по ссылке: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                if platform == "VK Music" {
+                    if let Some(fallback_q) = extract_vk_fallback_query(&nodelink.http, &normalized).await {
+                        if let Ok(mut track) = search_nodelink_prefixes(
+                            nodelink,
+                            &fallback_q,
+                            requested_by,
+                            &[("ymsearch", "Yandex Music"), ("ytsearch", "YouTube"), ("scsearch", "SoundCloud")],
+                        )
+                        .await
+                        {
+                            track.source_platform = "VK Music".to_string();
+                            return Ok(track);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let lower = normalized.to_lowercase();
+    let vk_tail = if lower.starts_with("vkmsearch:") {
+        Some(normalized[10..].trim())
+    } else if lower.starts_with("vkm:") {
+        Some(normalized[4..].trim())
+    } else if lower.starts_with("vk:") {
+        Some(normalized[3..].trim())
+    } else {
+        None
+    };
+    if let Some(clean_q) = vk_tail {
+        if clean_q.is_empty() {
+            return Err(anyhow!("Введите название трека после префикса VK."));
+        }
+        return search_nodelink_prefixes(
+            nodelink,
+            clean_q,
+            requested_by,
+            &[
+                ("vkmsearch", "VK Music"),
+                ("ymsearch", "Yandex Music"),
+                ("ytsearch", "YouTube"),
+                ("scsearch", "SoundCloud"),
+            ],
+        )
+        .await;
+    }
+
+    search_nodelink_prefixes(
+        nodelink,
+        &normalized,
+        requested_by,
+        &[
+            ("ytsearch", "YouTube"),
+            ("scsearch", "SoundCloud"),
+            ("ymsearch", "Yandex Music"),
+            ("vkmsearch", "VK Music"),
+        ],
+    )
+    .await
 }
 
 pub async fn synthesize_fish_audio_tts(

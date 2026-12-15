@@ -97,16 +97,9 @@ export default function App() {
     }
   };
 
-  const handleSignIn = async () => {
+  const handleSignIn = () => {
     setAuthBusy(true);
-    try {
-      const result = await apiRequest<SessionResponse>('/auth/login', { method: 'POST' });
-      setAuthenticated(result.authenticated);
-      setCsrf(result.csrf);
-      setCurrentUserId(result.user?.id ?? '');
-    } finally {
-      setAuthBusy(false);
-    }
+    window.location.assign('/auth/login');
   };
 
   const handleOpenPublicProfile = (guildId: string, memberId?: string) => {
@@ -136,7 +129,9 @@ export default function App() {
             setAuthenticated(nextAuth);
             if (nextCsrf !== undefined) setCsrf(nextCsrf);
           }}
+          onSignIn={handleSignIn}
           onOpenPublicProfile={handleOpenPublicProfile}
+          onOpenProfilesDirectory={() => handleNavigate('profiles')}
         />
       )}
 

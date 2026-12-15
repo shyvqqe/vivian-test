@@ -241,9 +241,17 @@ const nodelinkEnv = {
   NODELINK_SOURCES_SOUNDCLOUD_ENABLED: 'true',
   NODELINK_SOURCES_SPOTIFY_ENABLED: 'true',
   NODELINK_SOURCES_YANDEXMUSIC_ENABLED: 'true',
+  NODELINK_SOURCES_VKMUSIC_ENABLED: 'true',
   NODELINK_SOURCES_HTTP_ENABLED: 'true',
   NODELINK_SOURCES_LOCAL_ENABLED: 'true',
   NODELINK_SOURCES_LOCAL_BASEPATH: '/tmp/vivian_tts'
+}
+
+if (process.env.VK_MUSIC_TOKEN && process.env.VK_MUSIC_TOKEN.trim()) {
+  nodelinkEnv.NODELINK_SOURCES_VKMUSIC_USERTOKEN = process.env.VK_MUSIC_TOKEN.trim()
+}
+if (process.env.VK_MUSIC_COOKIE && process.env.VK_MUSIC_COOKIE.trim()) {
+  nodelinkEnv.NODELINK_SOURCES_VKMUSIC_USERCOOKIE = process.env.VK_MUSIC_COOKIE.trim()
 }
 
 const vpnProxyUri = (process.env.VPN_PROXY_URI || '').trim()

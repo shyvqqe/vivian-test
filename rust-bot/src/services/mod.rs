@@ -1,9 +1,10 @@
 use crate::cards;
 use crate::config::AppConfig;
+use crate::models::MemberRecord;
 use crate::security;
 use crate::store::BotState;
 use anyhow::{anyhow, Result};
-use chrono::{Timelike, Utc};
+use chrono::{Duration, Timelike, Utc};
 use poise::serenity_prelude::{
     self as serenity, AuditLogEntry, CreateAttachment, CreateEmbed, CreateMessage, GuildId,
     Member, Message, RoleId, UserId,
@@ -328,9 +329,101 @@ pub async fn handle_member_join(
         }
     }
 
-    for role_str in &settings.auto_role_ids {
-        if let Ok(role_id) = role_str.parse::<u64>() {
-            let _ = member.add_role(&ctx.http, RoleId::new(role_id)).await;
+    let mut skip_auto_roles = false;
+    if !member.user.bot && settings.moderate_newcomer_days > 0 {
+        let created_ts = member.user.created_at().unix_timestamp();
+        let age_days = ((now_ts - created_ts).max(0)) / 86_400;
+        if age_days < settings.moderate_newcomer_days {
+            let action = settings.moderate_newcomer_action.to_lowercase();
+            let reason = format!(
+                "Аккаунту {} дн. (минимум для сервера: {} дн.)",
+                age_days, settings.moderate_newcomer_days
+            );
+            let mut log_title = "Фильтр новорегов · Предупреждение";
+            let mut log_action = "newcomer_flagged";
+
+            if action == "kick" {
+                let _ = member
+                    .guild_id
+                    .kick_with_reason(&ctx.http, member.user.id, &reason)
+                    .await;
+                log_title = "Фильтр новорегов · Кик";
+                log_action = "newcomer_kick";
+            } else if action == "ban" {
+                let _ = member
+                    .guild_id
+                    .ban_with_reason(&ctx.http, member.user.id, 0, &reason)
+                    .await;
+                log_title = "Фильтр новорегов · Бан";
+                log_action = "newcomer_ban";
+            } else if action == "jail" {
+                if let Some(jail_role) = settings
+                    .jail_role_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let _ = member.add_role(&ctx.http, RoleId::new(jail_role)).await;
+                }
+                let mins = settings.jail_duration_minutes.max(1);
+                {
+                    let mut guard = state.db.write().await;
+                    let guild = guard.guilds.entry(guild_id_str.clone()).or_default();
+                    let rec = guild
+                        .members
+                        .entry(member.user.id.to_string())
+                        .or_insert_with(|| MemberRecord {
+                            id: member.user.id.to_string(),
+                            display_name: member.user.name.clone(),
+                            public_profile: true,
+                            level: 1,
+                            xp_required: 150,
+                            ..Default::default()
+                        });
+                    rec.jailed_until = Some(Utc::now() + Duration::minutes(mins));
+                }
+                skip_auto_roles = true;
+                log_title = "Фильтр новорегов · Карантин";
+                log_action = "newcomer_quarantine";
+            }
+
+            state
+                .push_audit_log(
+                    &guild_id_str,
+                    log_action,
+                    "Vivian Newcomer Guard",
+                    &member.user.name,
+                    &reason,
+                )
+                .await;
+
+            if let Some(ch_id) = settings
+                .log_channel_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let embed = CreateEmbed::new()
+                    .title(log_title)
+                    .description(format!(
+                        "<@{}> (`{}`) · {reason}",
+                        member.user.id, member.user.id
+                    ))
+                    .color(0xE05A6D);
+                let _ = serenity::ChannelId::new(ch_id)
+                    .send_message(&ctx.http, CreateMessage::new().embed(embed))
+                    .await;
+            }
+
+            if action == "kick" || action == "ban" {
+                return;
+            }
+        }
+    }
+
+    if !skip_auto_roles {
+        for role_str in &settings.auto_role_ids {
+            if let Ok(role_id) = role_str.parse::<u64>() {
+                let _ = member.add_role(&ctx.http, RoleId::new(role_id)).await;
+            }
         }
     }
 

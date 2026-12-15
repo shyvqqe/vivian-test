@@ -28,6 +28,7 @@ import type {
   GuildPayload,
   GuildSettings,
   GuildSummary,
+  PublicOverview,
   SettingCategory,
 } from '../types/vivian';
 import { ChannelMultiSelect } from './ChannelMultiSelect';
@@ -44,14 +45,18 @@ interface DashboardViewProps {
   authenticated: boolean;
   csrf: string;
   onAuthChange: (authenticated: boolean, csrf?: string) => void;
+  onSignIn: () => void;
   onOpenPublicProfile: (guildId: string, memberId?: string) => void;
+  onOpenProfilesDirectory: () => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   authenticated,
   csrf,
   onAuthChange,
+  onSignIn,
   onOpenPublicProfile,
+  onOpenProfilesDirectory,
 }) => {
   const [guilds, setGuilds] = useState<GuildSummary[]>([]);
   const [selectedGuildId, setSelectedGuildId] = useState<string>('');
@@ -69,6 +74,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [activeCategory, setActiveCategory] = useState<'All' | SettingCategory>('All');
   const [submittedErrors, setSubmittedErrors] = useState<Record<string, string>>({});
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [publicOverview, setPublicOverview] = useState<PublicOverview | null>(null);
   const [pendingAction, setPendingAction] = useState<{
     type: 'switch' | 'reload';
     targetGuildId?: string;
@@ -190,7 +196,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setGuildData(null);
       setGuilds([]);
       setLoadingGuilds(false);
-      setStatus({ tone: 'info', text: 'Sign in with Discord to configure your servers.' });
+      const searchParams = new URLSearchParams(window.location.search);
+      const authFlag = searchParams.get('auth');
+      const oauthErr = searchParams.get('error');
+      if (authFlag === 'missing_oauth_config') {
+        setStatus({
+          tone: 'error',
+          text: 'Discord OAuth is not configured yet. Set DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET on the host.',
+        });
+      } else if (oauthErr) {
+        setStatus({
+          tone: 'error',
+          text: `Discord sign-in failed (${oauthErr}). Check DISCORD_REDIRECT_URI in Discord Developer Portal.`,
+        });
+      } else {
+        setStatus({ tone: 'info', text: 'Sign in with Discord to configure your servers.' });
+      }
+      apiRequest<PublicOverview>('/api/public/overview')
+        .then((res) => setPublicOverview(res))
+        .catch(() => {});
     }
   }, [authenticated]);
 
@@ -328,20 +352,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  const handleDiscordLogin = async () => {
-    setStatus({ tone: 'loading', text: 'Signing in with Discord…' });
-    try {
-      const result = await apiRequest<{ authenticated: boolean; csrf: string }>(
-        '/auth/login',
-        { method: 'POST' },
-      );
-      onAuthChange(result.authenticated, result.csrf);
-    } catch (err) {
-      setStatus({
-        tone: 'error',
-        text: err instanceof Error ? err.message : 'Discord sign-in failed.',
-      });
-    }
+  const handleDiscordLogin = () => {
+    setStatus({ tone: 'loading', text: 'Redirecting to Discord OAuth…' });
+    onSignIn();
   };
 
   const groupedFields = useMemo(() => {
@@ -431,25 +444,65 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
 
       {!authenticated && (
-        <section
-          aria-labelledby="login-heading"
-          className="mt-8 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-7 sm:p-9"
-        >
-          <h2 id="login-heading" className="font-display text-2xl font-medium text-[var(--ink)]">
-            Sign in with Discord.
-          </h2>
-          <p className="mt-3 max-w-xl text-sm leading-relaxed text-[var(--muted)]">
-            Use an account with Manage Server permission. Only servers that already have Vivian will appear.
-          </p>
-          <button
-            type="button"
-            onClick={handleDiscordLogin}
-            className="mt-6 inline-flex min-h-12 cursor-pointer items-center gap-6 rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+        <div className="mt-8 space-y-6">
+          {publicOverview && (
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              {[
+                { name: 'Active servers', value: publicOverview.guilds_count },
+                { name: 'Tracked members', value: publicOverview.tracked_members },
+                { name: 'Messages logged', value: publicOverview.total_messages },
+                { name: 'Commands executed', value: publicOverview.total_commands },
+              ].map((metric) => (
+                <div
+                  key={metric.name}
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
+                >
+                  <strong className="font-display tabular-nums block truncate text-2xl font-medium text-[var(--ink)] sm:text-3xl">
+                    {formatSafeCount(metric.value)}
+                  </strong>
+                  <span className="mt-1.5 block text-xs uppercase tracking-wider text-[var(--muted)]">
+                    {metric.name}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <section
+            aria-labelledby="login-heading"
+            className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-7 sm:p-9"
           >
-            <span>Continue with Discord</span>
-            <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </section>
+            <h2 id="login-heading" className="font-display text-2xl font-medium text-[var(--ink)]">
+              Sign in with Discord.
+            </h2>
+            <p className="mt-3 max-w-xl text-sm leading-relaxed text-[var(--muted)]">
+              Use an account with Manage Server permission. Only servers that already have Vivian will appear.
+            </p>
+            {publicOverview && !publicOverview.oauth_configured && (
+              <p className="font-mono-tabular mt-3 text-xs text-[var(--warning)]">
+                OAuth callback ready at {publicOverview.redirect_uri} · waiting for DISCORD_CLIENT_ID &amp; DISCORD_CLIENT_SECRET.
+              </p>
+            )}
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleDiscordLogin}
+                className="inline-flex min-h-12 cursor-pointer items-center gap-6 rounded-xl bg-[var(--accent)] px-5 py-3 text-sm font-semibold text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+              >
+                <span>Continue with Discord</span>
+                <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={onOpenProfilesDirectory}
+                className="inline-flex min-h-12 cursor-pointer items-center gap-2 rounded-xl border border-[var(--line-strong)] bg-[#211c23] px-5 py-3 text-sm font-medium text-[var(--ink)] transition-colors hover:border-[var(--accent)]"
+              >
+                <span>Browse Public Profiles</span>
+                <ArrowUpRight className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+              </button>
+            </div>
+          </section>
+        </div>
       )}
 
       {authenticated && (
@@ -764,6 +817,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                                     {errorMsg}
                                   </p>
                                 )}
+                              </div>
+                            );
+                          }
+
+                          if (key === 'moderate_newcomer_action') {
+                            const currentVal = typeof val === 'string' && val ? val : 'jail';
+                            return (
+                              <div key={key} className="flex flex-col gap-2 py-4 first:pt-2 last:pb-1">
+                                <label
+                                  htmlFor={`field-${key}`}
+                                  className="text-sm text-[var(--ink-secondary)]"
+                                >
+                                  {label}
+                                  {isModified && (
+                                    <span className="ml-2 text-xs text-[var(--accent)]">
+                                      · Modified
+                                    </span>
+                                  )}
+                                </label>
+                                <select
+                                  id={`field-${key}`}
+                                  name={key}
+                                  value={currentVal}
+                                  onChange={(e) => updateDraftField(key, e.target.value)}
+                                  className="min-h-11 w-full rounded-lg border border-[var(--line-strong)] bg-[#211c23] px-3 py-2 text-sm text-[var(--ink)]"
+                                >
+                                  <option value="log">Log alert only</option>
+                                  <option value="jail">Quarantine (Jail role)</option>
+                                  <option value="kick">Kick from server</option>
+                                  <option value="ban">Ban from server</option>
+                                </select>
                               </div>
                             );
                           }

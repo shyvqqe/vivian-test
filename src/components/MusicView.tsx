@@ -126,7 +126,7 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
         <em className="not-italic text-[var(--accent)]">zero stutter.</em>
       </h1>
       <p className="mt-5 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
-        Stream from YouTube, Spotify, SoundCloud, and Yandex Music directly through Vivian&apos;s Rust audio engine with real-time queue control.
+        Stream from YouTube, Spotify, VK Music, SoundCloud, and Yandex Music directly through Vivian&apos;s Rust audio engine with real-time queue control.
       </p>
 
       {!authenticated ? (
@@ -190,7 +190,7 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
               type="text"
               value={trackInput}
               onChange={(e) => setTrackInput(e.target.value)}
-              placeholder="Paste YouTube, Spotify, Yandex Music, SoundCloud URL or search query…"
+              placeholder="Paste YouTube, Spotify, VK Music, Yandex Music, SoundCloud URL or search query…"
               aria-label="Track URL or search query"
               className="min-h-12 flex-1 rounded-xl border border-[var(--line-strong)] bg-[#211c23] px-4 py-2.5 text-sm text-[var(--ink)] placeholder:text-[var(--muted)]/70"
             />

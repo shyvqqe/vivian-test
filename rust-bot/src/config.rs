@@ -34,10 +34,23 @@ impl AppConfig {
         );
         let client_id = env::var("DISCORD_CLIENT_ID").unwrap_or_default();
         let client_secret = env::var("DISCORD_CLIENT_SECRET").unwrap_or_default();
+        let fly_app_url = env::var("FLY_APP_NAME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|app| format!("https://{app}.fly.dev"));
+        let public_site_url = env::var("PUBLIC_SITE_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| fly_app_url.clone())
+            .unwrap_or_else(|| "https://vivian.lat".to_string());
         let redirect_uri = env::var("DISCORD_REDIRECT_URI")
-            .unwrap_or_else(|_| "http://localhost:3000/auth/callback".to_string());
-        let public_site_url =
-            env::var("PUBLIC_SITE_URL").unwrap_or_else(|_| "https://vivian.lat".to_string());
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| fly_app_url.map(|base| format!("{base}/auth/callback")))
+            .unwrap_or_else(|| "http://localhost:3000/auth/callback".to_string());
         let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
         let local_http_port = port.parse::<u16>().unwrap_or(8080);
         let web_bind_addr =

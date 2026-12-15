@@ -209,7 +209,7 @@ async fn api_session(State(state): State<WebState>, headers: HeaderMap) -> impl 
 }
 
 async fn auth_login_get(State(state): State<WebState>) -> impl IntoResponse {
-    if state.config.client_id.is_empty() {
+    if state.config.client_id.is_empty() || state.config.client_secret.is_empty() {
         return Redirect::to("/?auth=missing_oauth_config").into_response();
     }
     let oauth_state = uuid::Uuid::new_v4().to_string();
@@ -573,6 +573,13 @@ async fn api_patch_guild_settings(
             Ok(mut parsed) => {
                 parsed.daily_reset_hour = parsed.daily_reset_hour.clamp(0, 23);
                 parsed.antiraid_join_threshold = parsed.antiraid_join_threshold.max(1);
+                parsed.moderate_newcomer_days = parsed.moderate_newcomer_days.clamp(0, 3650);
+                let action_norm = parsed.moderate_newcomer_action.trim().to_lowercase();
+                parsed.moderate_newcomer_action = if matches!(action_norm.as_str(), "log" | "jail" | "kick" | "ban") {
+                    action_norm
+                } else {
+                    "jail".to_string()
+                };
                 parsed.jail_duration_minutes = parsed.jail_duration_minutes.max(1);
                 parsed.daily_reward_amount = parsed.daily_reward_amount.max(0);
                 parsed.xp_cooldown_seconds = parsed.xp_cooldown_seconds.max(0);
@@ -876,6 +883,42 @@ async fn api_music_action(
     Json(snapshot).into_response()
 }
 
+async fn api_public_overview(State(state): State<WebState>) -> impl IntoResponse {
+    let guard = state.bot.db.read().await;
+    let music_guard = state.bot.music.read().await;
+    let guilds_count = guard.guilds.len();
+    let mut tracked_members = 0_u64;
+    let mut total_messages = 0_u64;
+    let mut total_commands = 0_u64;
+    let mut public_profiles_count = 0_usize;
+
+    for guild in guard.guilds.values() {
+        tracked_members += guild.stats.tracked_members;
+        total_messages += guild.stats.messages;
+        total_commands += guild.stats.commands;
+        if guild.settings.public_profiles_enabled {
+            public_profiles_count += guild.members.values().filter(|m| m.public_profile).count();
+        }
+    }
+
+    let active_music_sessions = music_guard
+        .values()
+        .filter(|m| m.is_playing || m.current.is_some())
+        .count();
+
+    Json(json!({
+        "oauth_configured": !state.config.client_id.is_empty() && !state.config.client_secret.is_empty(),
+        "redirect_uri": state.config.redirect_uri,
+        "guilds_count": guilds_count,
+        "tracked_members": tracked_members,
+        "total_messages": total_messages,
+        "total_commands": total_commands,
+        "public_profiles_count": public_profiles_count,
+        "active_music_sessions": active_music_sessions,
+    }))
+    .into_response()
+}
+
 async fn api_public_directory(State(state): State<WebState>) -> impl IntoResponse {
     let guard = state.bot.db.read().await;
     let mut profiles = Vec::new();
@@ -1157,6 +1200,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/guilds/:id/logs", get(api_get_logs))
         .route("/api/guilds/:id/music", get(api_get_music))
         .route("/api/guilds/:id/music/action", post(api_music_action))
+        .route("/api/public/overview", get(api_public_overview))
         .route("/api/public/directory", get(api_public_directory))
         .route(
             "/api/public/guilds/:guild_id/members/:member_id",
