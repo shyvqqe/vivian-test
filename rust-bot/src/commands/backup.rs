@@ -49,36 +49,36 @@ async fn apply_snapshot_to_guild(
     let current_channel = ctx.channel_id();
 
     if clear_existing {
-        if let Ok(existing_channels) = guild_id.channels(&ctx.http).await {
+        if let Ok(existing_channels) = guild_id.channels(ctx.http()).await {
             for (ch_id, ch) in existing_channels {
                 if ch_id == current_channel || ch.kind == ChannelType::Category {
                     continue;
                 }
-                let _ = ch_id.delete(&ctx.http).await;
+                let _ = ch_id.delete(ctx.http()).await;
             }
-            if let Ok(remaining) = guild_id.channels(&ctx.http).await {
+            if let Ok(remaining) = guild_id.channels(ctx.http()).await {
                 for (ch_id, ch) in remaining {
                     if ch_id == current_channel {
                         continue;
                     }
                     if ch.kind == ChannelType::Category {
-                        let _ = ch_id.delete(&ctx.http).await;
+                        let _ = ch_id.delete(ctx.http()).await;
                     }
                 }
             }
         }
-        if let Ok(existing_roles) = guild_id.roles(&ctx.http).await {
+        if let Ok(existing_roles) = guild_id.roles(ctx.http()).await {
             for (role_id, role) in existing_roles {
                 if role_id.get() == guild_id.get() || role.managed {
                     continue;
                 }
-                let _ = guild_id.delete_role(&ctx.http, role_id).await;
+                let _ = guild_id.delete_role(ctx.http(), role_id).await;
             }
         }
     }
 
     let existing_role_names: HashSet<String> = guild_id
-        .roles(&ctx.http)
+        .roles(ctx.http())
         .await
         .unwrap_or_default()
         .into_values()
@@ -100,7 +100,7 @@ async fn apply_snapshot_to_guild(
             .hoist(r.hoist)
             .mentionable(r.mentionable)
             .permissions(Permissions::from_bits_truncate(r.permissions));
-        if let Ok(created) = guild_id.create_role(&ctx.http, builder).await {
+        if let Ok(created) = guild_id.create_role(ctx.http(), builder).await {
             created_role_ids.insert(r.name.to_lowercase(), created.id.to_string());
             roles_created += 1;
         }
@@ -108,7 +108,7 @@ async fn apply_snapshot_to_guild(
 
     let mut existing_categories: HashMap<String, ChannelId> = HashMap::new();
     let mut existing_channel_keys: HashSet<String> = HashSet::new();
-    if let Ok(chs) = guild_id.channels(&ctx.http).await {
+    if let Ok(chs) = guild_id.channels(ctx.http()).await {
         for ch in chs.values() {
             if ch.kind == ChannelType::Category {
                 existing_categories.insert(ch.name.to_lowercase(), ch.id);
@@ -131,7 +131,7 @@ async fn apply_snapshot_to_guild(
         let builder = CreateChannel::new(&cat.name)
             .kind(ChannelType::Category)
             .position(cat.position);
-        if let Ok(created) = guild_id.create_channel(&ctx.http, builder).await {
+        if let Ok(created) = guild_id.create_channel(ctx.http(), builder).await {
             existing_categories.insert(key, created.id);
             channels_created += 1;
         }
@@ -168,7 +168,7 @@ async fn apply_snapshot_to_guild(
             }
         }
 
-        if let Ok(created) = guild_id.create_channel(&ctx.http, builder).await {
+        if let Ok(created) = guild_id.create_channel(ctx.http(), builder).await {
             created_text_ids.insert(ch.name.to_lowercase(), created.id.to_string());
             channels_created += 1;
         }
@@ -334,7 +334,7 @@ pub async fn save(
         .map(|g| g.name.clone())
         .unwrap_or_else(|| guild_id_str.clone());
 
-    let raw_roles = guild_id.roles(&ctx.http).await?;
+    let raw_roles = guild_id.roles(ctx.http()).await?;
     let mut roles: Vec<BackupRole> = raw_roles
         .into_values()
         .filter(|r| r.id.get() != guild_id.get() && !r.managed)
@@ -349,7 +349,7 @@ pub async fn save(
         .collect();
     roles.sort_by_key(|r| r.position);
 
-    let raw_channels = guild_id.channels(&ctx.http).await?;
+    let raw_channels = guild_id.channels(ctx.http()).await?;
     let mut category_names: HashMap<ChannelId, String> = HashMap::new();
     let mut categories = Vec::new();
     for ch in raw_channels.values() {

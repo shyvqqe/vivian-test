@@ -28,6 +28,7 @@ pub struct BotState {
     pub serenity_cache: Arc<RwLock<Option<Arc<Cache>>>>,
     pub nodelink: Arc<NodeLinkManager>,
     pub tts_clips: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    pub temp_voice_rooms: Arc<RwLock<HashMap<String, (String, String)>>>,
 }
 
 impl BotState {
@@ -77,6 +78,12 @@ impl BotState {
                      creator_name TEXT NOT NULL,
                      payload TEXT NOT NULL,
                      created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS temp_voice_rooms (
+                     channel_id TEXT PRIMARY KEY,
+                     guild_id TEXT NOT NULL,
+                     owner_id TEXT NOT NULL,
+                     created_at TEXT NOT NULL
                  );",
             )?;
 
@@ -93,6 +100,22 @@ impl BotState {
                         if let Ok(guild_store) = serde_json::from_str::<GuildDataStore>(&payload) {
                             loaded.guilds.insert(gid, guild_store);
                         }
+                    }
+                }
+            }
+
+            let mut loaded_rooms: HashMap<String, (String, String)> = HashMap::new();
+            {
+                let mut stmt = conn.prepare("SELECT channel_id, guild_id, owner_id FROM temp_voice_rooms")?;
+                let rows = stmt.query_map([], |row| {
+                    let ch_id: String = row.get(0)?;
+                    let gid: String = row.get(1)?;
+                    let uid: String = row.get(2)?;
+                    Ok((ch_id, gid, uid))
+                })?;
+                for row_res in rows {
+                    if let Ok((ch_id, gid, uid)) = row_res {
+                        loaded_rooms.insert(ch_id, (gid, uid));
                     }
                 }
             }
@@ -118,9 +141,11 @@ impl BotState {
                 }
             }
 
-            Ok((conn, loaded))
+            Ok((conn, loaded, loaded_rooms))
         })
         .await??;
+
+        let (conn, db, loaded_rooms) = (conn.0, conn.1, conn.2);
 
         tracing::info!(
             "SQLite database ready ({} guild records loaded)",
@@ -141,6 +166,7 @@ impl BotState {
             serenity_cache: Arc::new(RwLock::new(None)),
             nodelink,
             tts_clips: Arc::new(RwLock::new(HashMap::new())),
+            temp_voice_rooms: Arc::new(RwLock::new(loaded_rooms)),
         })
     }
 
@@ -469,6 +495,48 @@ impl BotState {
         })
         .await
         .unwrap_or(false)
+    }
+
+    pub async fn register_temp_voice_room(&self, channel_id: &str, guild_id: &str, owner_id: &str) {
+        self.temp_voice_rooms.write().await.insert(
+            channel_id.to_string(),
+            (guild_id.to_string(), owner_id.to_string()),
+        );
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let ch = channel_id.to_string();
+        let gid = guild_id.to_string();
+        let uid = owner_id.to_string();
+        let now_str = Utc::now().to_rfc3339();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = conn_arc.lock() {
+                let _ = conn.execute(
+                    "INSERT INTO temp_voice_rooms (channel_id, guild_id, owner_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(channel_id) DO UPDATE SET owner_id = excluded.owner_id",
+                    params![ch, gid, uid, now_str],
+                );
+            }
+        })
+        .await;
+    }
+
+    pub async fn get_temp_voice_room(&self, channel_id: &str) -> Option<(String, String)> {
+        self.temp_voice_rooms.read().await.get(channel_id).cloned()
+    }
+
+    pub async fn remove_temp_voice_room(&self, channel_id: &str) {
+        self.temp_voice_rooms.write().await.remove(channel_id);
+        let conn_arc = Arc::clone(&self.sqlite_conn);
+        let ch = channel_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = conn_arc.lock() {
+                let _ = conn.execute(
+                    "DELETE FROM temp_voice_rooms WHERE channel_id = ?1",
+                    params![ch],
+                );
+            }
+        })
+        .await;
     }
 
     pub async fn get_or_init_guild_settings(&self, guild_id: &str) -> GuildSettings {

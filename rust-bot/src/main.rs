@@ -82,6 +82,8 @@ async fn main() -> anyhow::Result<()> {
                 commands::admin::serverinfo(),
                 commands::admin::help(),
                 commands::backup::backup(),
+                commands::rooms::room(),
+                commands::roles::roles(),
                 commands::music::play(),
                 commands::music::voice(),
                 commands::music::pause(),
@@ -157,6 +159,24 @@ async fn main() -> anyhow::Result<()> {
                         }
                         FullEvent::GuildAuditLogEntryCreate { entry, guild_id } => {
                             services::handle_audit_log_entry(ctx, &data.state, &data.config, entry, *guild_id).await;
+                        }
+                        FullEvent::VoiceStateUpdate { old, new } => {
+                            commands::rooms::handle_voice_state_update(ctx, &data.state, old, new).await;
+                        }
+                        FullEvent::InteractionCreate { interaction } => {
+                            if let serenity::Interaction::Component(component) = interaction {
+                                if component.data.custom_id.starts_with("vroom:") {
+                                    commands::rooms::handle_room_button_interaction(
+                                        ctx,
+                                        &data.state,
+                                        component,
+                                    )
+                                    .await;
+                                } else if component.data.custom_id.starts_with("vivian_role:") {
+                                    commands::roles::handle_role_button_interaction(ctx, component)
+                                        .await;
+                                }
+                            }
                         }
                         _ => {}
                     }

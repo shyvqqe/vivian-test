@@ -472,6 +472,7 @@ async fn api_get_guild(
                         let kind = match c.kind {
                             ChannelType::Text | ChannelType::News | ChannelType::Forum => "text",
                             ChannelType::Voice | ChannelType::Stage => "voice",
+                            ChannelType::Category => "category",
                             _ => return None,
                         };
                         Some(DiscordChannelStub {
@@ -581,6 +582,7 @@ async fn api_patch_guild_settings(
                     "jail".to_string()
                 };
                 parsed.jail_duration_minutes = parsed.jail_duration_minutes.max(1);
+                parsed.voice_room_limit = parsed.voice_room_limit.clamp(0, 99);
                 parsed.daily_reward_amount = parsed.daily_reward_amount.max(0);
                 parsed.xp_cooldown_seconds = parsed.xp_cooldown_seconds.max(0);
                 guild.settings = parsed.clone();

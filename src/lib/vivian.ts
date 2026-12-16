@@ -38,7 +38,8 @@ export function isRoleSetting(key: string): boolean {
   return key.includes('role');
 }
 
-export function getExpectedChannelKind(key: string): 'voice' | 'text' {
+export function getExpectedChannelKind(key: string): 'voice' | 'text' | 'category' {
+  if (key.includes('category')) return 'category';
   return key.startsWith('voice_') || key.includes('voice_channel') ? 'voice' : 'text';
 }
 
@@ -46,7 +47,7 @@ export function categorizeSetting(key: string): SettingCategory {
   if (key.startsWith('moderate_') || key.startsWith('jail_') || key.startsWith('antiraid_')) {
     return 'Moderation';
   }
-  if (isIdField(key)) {
+  if (isIdField(key) || key.startsWith('voice_')) {
     return 'Channels and roles';
   }
   if (key.endsWith('_enabled')) {

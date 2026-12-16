@@ -425,6 +425,11 @@ pub async fn help(ctx: Context<'_>) -> Result<(), Error> {
             false,
         )
         .field(
+            "Private Voice Rooms & Self-Roles",
+            "`/room setup|name|limit|lock|unlock|hide|show|permit|kick|claim`, `/roles panel|add|remove`",
+            false,
+        )
+        .field(
             "Server Backups & Configuration",
             "`/backup save|list|restore|template|delete`, `/setup`, `/config`, `/serverinfo`",
             false,

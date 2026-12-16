@@ -4,6 +4,8 @@ pub mod casino;
 pub mod community;
 pub mod moderation;
 pub mod music;
+pub mod roles;
+pub mod rooms;
 
 use crate::config::AppConfig;
 use crate::store::BotState;
