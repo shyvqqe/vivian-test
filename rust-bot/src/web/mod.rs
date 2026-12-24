@@ -153,12 +153,38 @@ fn decode_session_cookie(secret: &[u8], headers: &HeaderMap) -> Option<SessionCo
     None
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() != b_bytes.len() {
+        return false;
+    }
+    a_bytes
+        .iter()
+        .zip(b_bytes.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 fn validate_csrf(headers: &HeaderMap, session: &SessionCookiePayload) -> bool {
     headers
         .get("x-csrf-token")
         .and_then(|h| h.to_str().ok())
-        .map(|token| token == session.csrf)
+        .map(|token| constant_time_eq(token, &session.csrf))
         .unwrap_or(false)
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
 }
 
 async fn api_health() -> impl IntoResponse {
@@ -250,13 +276,23 @@ async fn auth_callback(
         return Redirect::to("/?error=invalid_state").into_response();
     };
 
-    let cookie_match = headers
-        .get(header::COOKIE)
-        .and_then(|c| c.to_str().ok())
-        .map(|s| s.contains(&format!("vivian_oauth={state_param}")))
-        .unwrap_or(false);
-    if !cookie_match {
+    let Some(cookie_state) = extract_cookie(&headers, "vivian_oauth") else {
         return Redirect::to("/?error=oauth_csrf_mismatch").into_response();
+    };
+    let Some((raw_state, sig)) = state_param.split_once('.') else {
+        return Redirect::to("/?error=oauth_csrf_mismatch").into_response();
+    };
+    if !constant_time_eq(cookie_state, &state_param)
+        || !verify_signature(&state.config.session_secret, raw_state, sig)
+    {
+        let mut clear_headers = HeaderMap::new();
+        clear_headers.insert(
+            header::SET_COOKIE,
+            "vivian_oauth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+                .parse()
+                .unwrap(),
+        );
+        return (clear_headers, Redirect::to("/?error=oauth_csrf_mismatch")).into_response();
     }
 
     let token_res = state
@@ -308,9 +344,15 @@ async fn auth_callback(
     };
 
     let mut out_headers = HeaderMap::new();
-    out_headers.insert(
+    out_headers.append(
         header::SET_COOKIE,
         format!("vivian_sid={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800")
+            .parse()
+            .unwrap(),
+    );
+    out_headers.append(
+        header::SET_COOKIE,
+        "vivian_oauth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
             .parse()
             .unwrap(),
     );
@@ -647,10 +689,17 @@ async fn api_get_music(
     Path(guild_id): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if decode_session_cookie(&state.config.session_secret, &headers).is_none() {
+    let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Discord sign-in required." })),
+        )
+            .into_response();
+    };
+    if !user_can_manage_guild(&state, &session, &guild_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Manage Server permission required." })),
         )
             .into_response();
     }
@@ -679,6 +728,13 @@ async fn api_music_action(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Invalid CSRF token." })),
+        )
+            .into_response();
+    }
+    if !user_can_manage_guild(&state, &session, &guild_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Manage Server permission required." })),
         )
             .into_response();
     }
@@ -804,29 +860,41 @@ async fn api_music_action(
         }
         "enqueue" => {
             let raw_query = body.query.unwrap_or_default().trim().to_string();
-            if raw_query.is_empty() {
+            if raw_query.is_empty() || raw_query.chars().count() > 300 {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Enter a track name or URL." })),
+                    Json(json!({ "error": "Enter a track name or URL (up to 300 characters)." })),
                 )
                     .into_response();
             }
-            let track = resolve_track_metadata(
+            {
+                let map = state.bot.music.read().await;
+                if let Some(entry) = map.get(&guild_id) {
+                    if entry.queue.len() >= 100 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": "Queue limit reached (100 tracks)." })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            let track = match resolve_track_metadata(
                 &state.bot.nodelink,
                 &raw_query,
                 &session.display_name,
             )
             .await
-            .unwrap_or_else(|_| MusicTrack {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: raw_query.clone(),
-                artist: detect_platform(&raw_query).to_string(),
-                source_url: raw_query.clone(),
-                source_platform: detect_platform(&raw_query).to_string(),
-                duration_seconds: 180,
-                requested_by: session.display_name.clone(),
-                encoded: None,
-            });
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": err.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
 
             let started_now = {
                 let mut map = state.bot.music.write().await;
@@ -1045,6 +1113,13 @@ async fn api_wall_post(
             )
                 .into_response();
         };
+        if !guild.settings.public_profiles_enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Public profiles are disabled on this server." })),
+            )
+                .into_response();
+        }
         let Some(member) = guild.members.get_mut(&member_id) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -1052,6 +1127,13 @@ async fn api_wall_post(
             )
                 .into_response();
         };
+        if !member.public_profile {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "This member has not published their public profile." })),
+            )
+                .into_response();
+        }
         member.wall.insert(
             0,
             WallPost {
@@ -1096,19 +1178,41 @@ async fn api_wall_like(
     }
     {
         let mut guard = state.bot.db.write().await;
-        if let Some(member) = guard
-            .guilds
-            .get_mut(&guild_id)
-            .and_then(|g| g.members.get_mut(&member_id))
-        {
-            if let Some(post) = member.wall.iter_mut().find(|p| p.id == post_id) {
-                if let Some(pos) = post.liked_by.iter().position(|u| u == &session.user_id) {
-                    post.liked_by.remove(pos);
-                    post.likes = post.likes.saturating_sub(1);
-                } else {
-                    post.liked_by.push(session.user_id);
-                    post.likes += 1;
-                }
+        let Some(guild) = guard.guilds.get_mut(&guild_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Server not found." })),
+            )
+                .into_response();
+        };
+        if !guild.settings.public_profiles_enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Public profiles are disabled on this server." })),
+            )
+                .into_response();
+        }
+        let Some(member) = guild.members.get_mut(&member_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Profile not found." })),
+            )
+                .into_response();
+        };
+        if !member.public_profile {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "This member has not published their public profile." })),
+            )
+                .into_response();
+        }
+        if let Some(post) = member.wall.iter_mut().find(|p| p.id == post_id) {
+            if let Some(pos) = post.liked_by.iter().position(|u| u == &session.user_id) {
+                post.liked_by.remove(pos);
+                post.likes = post.likes.saturating_sub(1);
+            } else {
+                post.liked_by.push(session.user_id);
+                post.likes += 1;
             }
         }
     }
@@ -1164,6 +1268,13 @@ async fn api_update_own_profile(
         }
         if let Some(mood) = body.mood {
             let trimmed = mood.trim().to_string();
+            if trimmed.chars().count() > 60 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Mood must be 60 characters or fewer." })),
+                )
+                    .into_response();
+            }
             member.mood = if trimmed.is_empty() {
                 None
             } else {
@@ -1172,6 +1283,13 @@ async fn api_update_own_profile(
         }
         if let Some(status_text) = body.status_text {
             let trimmed = status_text.trim().to_string();
+            if trimmed.chars().count() > 200 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Status text must be 200 characters or fewer." })),
+                )
+                    .into_response();
+            }
             member.status_text = if trimmed.is_empty() {
                 None
             } else {

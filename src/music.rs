@@ -48,6 +48,65 @@ fn normalize_spotify_url(raw: &str) -> String {
     raw.to_string()
 }
 
+fn is_blocked_internal_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (segs[0] & 0xfe00) == 0xfc00
+                    || (segs[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn validate_safe_external_http_url(raw: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if is_blocked_internal_host(host) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn validate_yandex_music_url(raw: &str) -> Option<url::Url> {
+    let parsed = validate_safe_external_http_url(raw)?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "music.yandex.ru" | "music.yandex.com" | "music.yandex.by" | "music.yandex.kz"
+    ) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
 async fn resolve_external_title(
     client: &reqwest::Client,
     url: &str,
@@ -72,8 +131,9 @@ async fn resolve_external_title(
     }
 
     if platform == "Yandex Music" {
+        let safe_yandex_url = validate_yandex_music_url(url)?;
         let resp = client
-            .get(url)
+            .get(safe_yandex_url)
             .header("User-Agent", "Mozilla/5.0")
             .send()
             .await
@@ -112,12 +172,16 @@ fn extract_ytdlp_entry(root: &Value) -> Option<&Value> {
 }
 
 async fn query_ytdlp(ytdlp_bin: &str, target: &str, fallback_platform: &str) -> Option<ParsedMetadata> {
+    if target.starts_with('-') {
+        return None;
+    }
     let output = Command::new(ytdlp_bin)
         .args([
             "--dump-single-json",
             "--no-playlist",
             "--no-warnings",
             "--quiet",
+            "--",
             target,
         ])
         .output()
@@ -246,7 +310,11 @@ pub async fn resolve_track_metadata(
     }
 
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let mut ytdl = YoutubeDl::new(client.clone(), trimmed.to_string());
+        let Some(safe_url) = validate_safe_external_http_url(trimmed) else {
+            return Err(anyhow!("URL must point to a public HTTP(S) media host."));
+        };
+        let safe_str = safe_url.to_string();
+        let mut ytdl = YoutubeDl::new(client.clone(), safe_str.clone());
         if let Ok(meta) = ytdl.aux_metadata().await {
             return Ok(MusicTrack {
                 id: uuid::Uuid::new_v4().to_string(),

@@ -97,9 +97,29 @@ export default function App() {
     }
   };
 
-  const handleSignIn = () => {
+  const handleSignIn = async () => {
     setAuthBusy(true);
-    window.location.assign('/auth/login');
+    try {
+      const result = await apiRequest<{
+        authenticated?: boolean;
+        csrf?: string;
+        user?: { id: string };
+        redirectUrl?: string;
+      }>('/auth/login', { method: 'POST' });
+      if (result.redirectUrl) {
+        window.location.assign(result.redirectUrl);
+        return;
+      }
+      if (result.authenticated && result.csrf) {
+        setAuthenticated(true);
+        setCsrf(result.csrf);
+        setCurrentUserId(result.user?.id ?? '');
+      }
+    } catch {
+      window.location.assign('/auth/login');
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   const handleOpenPublicProfile = (guildId: string, memberId?: string) => {

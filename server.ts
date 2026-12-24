@@ -11,18 +11,26 @@ import type {
   MusicState,
   MusicTrack,
   PublicProfileData,
-} from './src/types/vivian';
-import { detectMusicPlatform, MAX_SETTINGS_PATCH_KEYS } from './src/lib/vivian';
+} from './src/types/vivian.ts';
+import { detectMusicPlatform, MAX_SETTINGS_PATCH_KEYS } from './src/lib/vivian.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'vivian_web_state.json');
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_SESSIONS = 2000;
+const MAX_QUEUE_TRACKS = 100;
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 interface SessionRecord {
   id: string;
   csrf: string;
   authenticated: boolean;
+  expiresAt: number;
+  accessToken?: string;
+  manageableGuildIds?: string[];
   user: {
     id: string;
     username: string;
@@ -39,6 +47,19 @@ interface PersistedWebState {
 
 const sessions = new Map<string, SessionRecord>();
 
+function pruneExpiredSessions(now = Date.now()) {
+  for (const [id, record] of sessions.entries()) {
+    if (record.expiresAt <= now) {
+      sessions.delete(id);
+    }
+  }
+  while (sessions.size >= MAX_SESSIONS) {
+    const oldestKey = sessions.keys().next().value;
+    if (!oldestKey) break;
+    sessions.delete(oldestKey);
+  }
+}
+
 function parseCookies(header: string | undefined): Record<string, string> {
   const result: Record<string, string> = {};
   if (!header) return result;
@@ -46,35 +67,194 @@ function parseCookies(header: string | undefined): Record<string, string> {
     const eq = part.indexOf('=');
     if (eq === -1) continue;
     const key = part.slice(0, eq).trim();
-    const val = decodeURIComponent(part.slice(eq + 1).trim());
-    if (key) result[key] = val;
+    if (!key) continue;
+    const rawVal = part.slice(eq + 1).trim();
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      // Ignore malformed percent-encoding instead of throwing URIError.
+    }
   }
   return result;
 }
 
-function getOrCreateSession(req: express.Request, res: express.Response): SessionRecord {
+function isHttpsRequest(req: express.Request): boolean {
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  return (
+    req.secure ||
+    (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim() === 'https')
+  );
+}
+
+function formatCookie(req: express.Request, name: string, value: string, maxAgeSeconds?: number): string {
+  const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly'];
+  if (isHttpsRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  if (typeof maxAgeSeconds === 'number') {
+    parts.push(`Max-Age=${maxAgeSeconds}`);
+  }
+  return parts.join('; ');
+}
+
+function getSession(req: express.Request): SessionRecord | null {
   const cookies = parseCookies(req.headers.cookie);
   const sid = cookies['vivian_sid'];
-  if (sid && sessions.has(sid)) {
-    return sessions.get(sid)!;
+  if (!sid) return null;
+  const record = sessions.get(sid);
+  if (!record) return null;
+  if (record.expiresAt <= Date.now()) {
+    sessions.delete(sid);
+    return null;
   }
+  return record;
+}
+
+function createAuthenticatedSession(
+  req: express.Request,
+  res: express.Response,
+  user: SessionRecord['user'],
+  accessToken?: string,
+  manageableGuildIds?: string[],
+): SessionRecord {
+  const existing = getSession(req);
+  if (existing) {
+    sessions.delete(existing.id);
+  }
+  pruneExpiredSessions();
   const newId = crypto.randomUUID();
   const record: SessionRecord = {
     id: newId,
     csrf: crypto.randomBytes(24).toString('hex'),
     authenticated: true,
-    user: {
-      id: '90128471928371001',
-      username: 'elena.r',
-      display_name: 'Elena Rostova',
-    },
+    expiresAt: Date.now() + SESSION_TTL_MS,
+    accessToken,
+    manageableGuildIds,
+    user,
   };
   sessions.set(newId, record);
-  res.setHeader(
-    'Set-Cookie',
-    `vivian_sid=${encodeURIComponent(newId)}; Path=/; HttpOnly; SameSite=Lax`,
-  );
+  res.setHeader('Set-Cookie', formatCookie(req, 'vivian_sid', newId, SESSION_TTL_MS / 1000));
   return record;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function signValue(data: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('hex');
+}
+
+function verifySignedValue(combined: string): string | null {
+  const dot = combined.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const data = combined.slice(0, dot);
+  const sig = combined.slice(dot + 1);
+  const expected = signValue(data);
+  return constantTimeEqual(sig, expected) ? data : null;
+}
+
+function verifySameOrigin(req: express.Request): boolean {
+  const hostHeader = req.headers['x-forwarded-host'] ?? req.headers.host;
+  const expectedHost = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
+  if (!expectedHost) return false;
+  const normalizedExpected = expectedHost.split(',')[0].trim().toLowerCase();
+
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      return parsed.host.toLowerCase() === normalizedExpected;
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const parsed = new URL(referer);
+      return parsed.host.toLowerCase() === normalizedExpected;
+    } catch {
+      return false;
+    }
+  }
+
+  // Allow non-browser same-origin API callers without Origin/Referer when CSRF token is checked.
+  return true;
+}
+
+function requireAuthAndCsrf(req: express.Request, res: express.Response): SessionRecord | null {
+  if (!verifySameOrigin(req)) {
+    res.status(403).json({ error: 'Cross-origin request rejected.' });
+    return null;
+  }
+  const session = getSession(req);
+  if (!session || !session.authenticated) {
+    res.status(401).json({ error: 'Discord sign-in required.' });
+    return null;
+  }
+  const token = req.header('X-CSRF-Token');
+  if (!token || !constantTimeEqual(token, session.csrf)) {
+    res.status(403).json({ error: 'Security check failed (invalid CSRF token). Reload and try again.' });
+    return null;
+  }
+  return session;
+}
+
+function userCanManageGuild(session: SessionRecord, guildId: string): boolean {
+  if (!guildsStore.has(guildId)) return false;
+  if (!session.manageableGuildIds) return true;
+  return session.manageableGuildIds.includes(guildId);
+}
+
+function isBlockedInternalHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) {
+    return true;
+  }
+  if (h === '::1' || h === '::' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) {
+    return true;
+  }
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateSafeExternalHttpUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    if (isBlockedInternalHostname(parsed.hostname)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 function createInitialGuilds(): Record<string, GuildPayload> {
@@ -495,9 +675,9 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
 }
 
 function loadState(): PersistedWebState {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (fs.existsSync(STATE_FILE)) {
-    try {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as Partial<PersistedWebState>;
       const guilds = parsed.guilds ?? createInitialGuilds();
       const defaults = createInitialGuilds();
@@ -514,14 +694,9 @@ function loadState(): PersistedWebState {
         auditLogs: parsed.auditLogs ?? createInitialLogs(),
         publicProfiles: parsed.publicProfiles ?? createInitialProfiles(),
       };
-    } catch {
-      return {
-        guilds: createInitialGuilds(),
-        music: createInitialMusic(),
-        auditLogs: createInitialLogs(),
-        publicProfiles: createInitialProfiles(),
-      };
     }
+  } catch {
+    // Fall back to default seed state if persisted file is unreadable or malformed.
   }
   return {
     guilds: createInitialGuilds(),
@@ -538,17 +713,29 @@ const auditLogsStore = new Map<string, AuditLogEntry[]>(Object.entries(persisted
 const publicProfiles: Record<string, PublicProfileData> = persisted.publicProfiles;
 
 function saveStateToDisk() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const payload: PersistedWebState = {
-    guilds: Object.fromEntries(guildsStore.entries()),
-    music: Object.fromEntries(musicStore.entries()),
-    auditLogs: Object.fromEntries(auditLogsStore.entries()),
-    publicProfiles,
-  };
-  const tmpFile = `${STATE_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
-  fs.renameSync(tmpFile, STATE_FILE);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const payload: PersistedWebState = {
+      guilds: Object.fromEntries(guildsStore.entries()),
+      music: Object.fromEntries(musicStore.entries()),
+      auditLogs: Object.fromEntries(auditLogsStore.entries()),
+      publicProfiles,
+    };
+    const tmpFile = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmpFile, STATE_FILE);
+  } catch (err) {
+    console.warn('Unable to persist web state to disk; continuing in memory:', err);
+  }
 }
+
+const NUMERIC_BOUNDS: Record<string, [number, number]> = {
+  antiraid_join_threshold: [1, 1000],
+  jail_duration_minutes: [1, 43200],
+  daily_reward_amount: [0, 1000000],
+  xp_cooldown_seconds: [0, 86400],
+  daily_reset_hour: [0, 23],
+};
 
 function validateAndNormalizePatch(
   existing: GuildPayload,
@@ -570,7 +757,12 @@ function validateAndNormalizePatch(
   const validChannelIds = new Set(existing.channels.map((c) => c.id));
 
   for (const [key, val] of Object.entries(rawPatch)) {
-    if (!(key in existing.settings)) {
+    if (
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype' ||
+      !Object.hasOwn(existing.settings, key)
+    ) {
       return { ok: false, error: `Unknown setting "${key}".` };
     }
     const currentVal = existing.settings[key];
@@ -618,36 +810,82 @@ function validateAndNormalizePatch(
       if (typeof val !== 'number' || !Number.isSafeInteger(val)) {
         return { ok: false, error: `"${key}" must be a whole number.` };
       }
-      if (key === 'daily_reset_hour') {
-        nextSettings[key] = Math.min(23, Math.max(0, val));
-      } else if (val < 0) {
-        return { ok: false, error: `"${key}" cannot be negative.` };
-      } else {
-        nextSettings[key] = val;
-      }
-      continue;
-    }
-
-    if (Array.isArray(currentVal)) {
-      if (!Array.isArray(val)) {
-        return { ok: false, error: `"${key}" must be an array.` };
+      const [minVal, maxVal] = NUMERIC_BOUNDS[key] ?? [0, 1000000];
+      if (val < minVal || val > maxVal) {
+        return {
+          ok: false,
+          error: `"${key}" must be between ${minVal} and ${maxVal}.`,
+        };
       }
       nextSettings[key] = val;
       continue;
     }
 
-    if (currentVal !== null && typeof currentVal === 'object') {
+    if (key === 'blocked_domains' || Array.isArray(currentVal)) {
+      if (!Array.isArray(val) || val.length > 100) {
+        return { ok: false, error: `"${key}" must be an array of at most 100 entries.` };
+      }
+      const cleaned: string[] = [];
+      for (const item of val) {
+        if (typeof item !== 'string') {
+          return { ok: false, error: `All entries in "${key}" must be text strings.` };
+        }
+        const trimmed = item.trim().toLowerCase();
+        if (!trimmed || trimmed.length > 253 || /[\s/\\]/.test(trimmed)) {
+          return { ok: false, error: `Invalid domain entry "${item}" in "${key}".` };
+        }
+        if (!cleaned.includes(trimmed)) cleaned.push(trimmed);
+      }
+      nextSettings[key] = cleaned;
+      continue;
+    }
+
+    if (key === 'quiet_hours' || (currentVal !== null && typeof currentVal === 'object')) {
       if (val === null || typeof val !== 'object' || Array.isArray(val)) {
         return { ok: false, error: `"${key}" must be an object.` };
       }
-      nextSettings[key] = val as Record<string, unknown>;
+      const obj = val as Record<string, unknown>;
+      if (key === 'quiet_hours') {
+        if (
+          typeof obj.enabled !== 'boolean' ||
+          typeof obj.start_hour !== 'number' ||
+          !Number.isSafeInteger(obj.start_hour) ||
+          obj.start_hour < 0 ||
+          obj.start_hour > 23 ||
+          typeof obj.end_hour !== 'number' ||
+          !Number.isSafeInteger(obj.end_hour) ||
+          obj.end_hour < 0 ||
+          obj.end_hour > 23
+        ) {
+          return {
+            ok: false,
+            error: '"quiet_hours" requires boolean enabled and integer start_hour/end_hour (0-23).',
+          };
+        }
+        nextSettings[key] = {
+          enabled: obj.enabled,
+          start_hour: obj.start_hour,
+          end_hour: obj.end_hour,
+        };
+      } else {
+        const sanitized: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          sanitized[k] = v;
+        }
+        nextSettings[key] = sanitized;
+      }
       continue;
     }
 
     if (typeof val !== 'string') {
       return { ok: false, error: `"${key}" must be text.` };
     }
-    nextSettings[key] = val.trim();
+    const trimmed = val.trim();
+    if (trimmed.length > 64) {
+      return { ok: false, error: `"${key}" must be 64 characters or fewer.` };
+    }
+    nextSettings[key] = trimmed;
   }
 
   return { ok: true, nextSettings };
@@ -655,6 +893,7 @@ function validateAndNormalizePatch(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -662,8 +901,8 @@ async function startServer() {
   });
 
   app.get('/api/session', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
+    const session = getSession(req);
+    if (!session || !session.authenticated) {
       res.status(401).json({ error: 'Discord sign-in required.' });
       return;
     }
@@ -675,48 +914,196 @@ async function startServer() {
   });
 
   app.get('/auth/login', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    session.authenticated = true;
-    session.csrf = crypto.randomBytes(24).toString('hex');
+    const clientId = process.env.DISCORD_CLIENT_ID?.trim() ?? '';
+    const clientSecret = process.env.DISCORD_CLIENT_SECRET?.trim() ?? '';
+    if (clientId && clientSecret) {
+      const host = req.get('host') || `localhost:${PORT}`;
+      const redirectUri =
+        process.env.DISCORD_REDIRECT_URI?.trim() || `${req.protocol}://${host}/auth/callback`;
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const exp = Date.now() + OAUTH_STATE_TTL_MS;
+      const payload = `${nonce}.${exp}`;
+      const signedState = `${payload}.${signValue(payload)}`;
+      const authUrl = new URL('https://discord.com/oauth2/authorize');
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('scope', 'identify guilds');
+      authUrl.searchParams.set('state', signedState);
+      res.setHeader(
+        'Set-Cookie',
+        formatCookie(req, 'vivian_oauth', signedState, OAUTH_STATE_TTL_MS / 1000),
+      );
+      res.redirect(authUrl.toString());
+      return;
+    }
+
+    createAuthenticatedSession(req, res, {
+      id: '90128471928371001',
+      username: 'elena.r',
+      display_name: 'Elena Rostova',
+    });
     res.redirect('/');
   });
 
   app.post('/auth/login', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    session.authenticated = true;
-    session.csrf = crypto.randomBytes(24).toString('hex');
+    if (!verifySameOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin login rejected.' });
+      return;
+    }
+    const clientId = process.env.DISCORD_CLIENT_ID?.trim() ?? '';
+    const clientSecret = process.env.DISCORD_CLIENT_SECRET?.trim() ?? '';
+    if (clientId && clientSecret) {
+      res.json({ redirectUrl: '/auth/login' });
+      return;
+    }
+    const session = createAuthenticatedSession(req, res, {
+      id: '90128471928371001',
+      username: 'elena.r',
+      display_name: 'Elena Rostova',
+    });
     res.json({ authenticated: true, csrf: session.csrf, user: session.user });
   });
 
-  app.post('/auth/logout', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    const token = req.header('X-CSRF-Token');
-    if (session.authenticated && token !== session.csrf) {
-      res.status(403).json({ error: 'Invalid CSRF token.' });
+  app.get('/auth/callback', async (req, res) => {
+    const clientId = process.env.DISCORD_CLIENT_ID?.trim() ?? '';
+    const clientSecret = process.env.DISCORD_CLIENT_SECRET?.trim() ?? '';
+    if (!clientId || !clientSecret) {
+      res.redirect('/?auth=missing_oauth_config');
       return;
     }
-    session.authenticated = false;
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const stateParam = typeof req.query.state === 'string' ? req.query.state : '';
+    if (!code) {
+      res.redirect('/?error=oauth_cancelled');
+      return;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieState = cookies['vivian_oauth'] ?? '';
+    const verifiedPayload = verifySignedValue(stateParam);
+    if (!stateParam || !cookieState || !constantTimeEqual(cookieState, stateParam) || !verifiedPayload) {
+      res.setHeader('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
+      res.redirect('/?error=oauth_csrf_mismatch');
+      return;
+    }
+    const expStr = verifiedPayload.split('.')[1];
+    if (!expStr || Number(expStr) < Date.now()) {
+      res.setHeader('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
+      res.redirect('/?error=oauth_state_expired');
+      return;
+    }
+
+    try {
+      const host = req.get('host') || `localhost:${PORT}`;
+      const redirectUri =
+        process.env.DISCORD_REDIRECT_URI?.trim() || `${req.protocol}://${host}/auth/callback`;
+      const tokenRes = await fetch('https://discord.com/api/v10/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: redirectUri,
+        }),
+      });
+      if (!tokenRes.ok) {
+        res.redirect('/?error=oauth_exchange_failed');
+        return;
+      }
+      const tokens = (await tokenRes.json()) as { access_token?: string };
+      if (!tokens.access_token) {
+        res.redirect('/?error=oauth_token_decode');
+        return;
+      }
+      const [meRes, guildsRes] = await Promise.all([
+        fetch('https://discord.com/api/v10/users/@me', {
+          headers: { Authorization: `Bearer ${tokens.access_token}` },
+        }),
+        fetch('https://discord.com/api/v10/users/@me/guilds', {
+          headers: { Authorization: `Bearer ${tokens.access_token}` },
+        }),
+      ]);
+      if (!meRes.ok) {
+        res.redirect('/?error=discord_user_fetch');
+        return;
+      }
+      const me = (await meRes.json()) as {
+        id: string;
+        username: string;
+        global_name?: string | null;
+      };
+      const userGuilds = guildsRes.ok
+        ? ((await guildsRes.json()) as Array<{ id: string; permissions: string }>)
+        : [];
+      const manageableGuildIds = userGuilds
+        .filter((g) => {
+          const bits = BigInt(g.permissions || '0');
+          return (bits & 0x20n) !== 0n || (bits & 0x8n) !== 0n;
+        })
+        .map((g) => g.id);
+
+      createAuthenticatedSession(
+        req,
+        res,
+        {
+          id: me.id,
+          username: me.username,
+          display_name: me.global_name || me.username,
+        },
+        tokens.access_token,
+        manageableGuildIds,
+      );
+      res.append('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
+      res.redirect('/');
+    } catch {
+      res.redirect('/?error=oauth_exchange_failed');
+    }
+  });
+
+  app.post('/auth/logout', (req, res) => {
+    if (!verifySameOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+    const session = getSession(req);
+    if (session?.authenticated) {
+      const token = req.header('X-CSRF-Token');
+      if (!token || !constantTimeEqual(token, session.csrf)) {
+        res.status(403).json({ error: 'Invalid CSRF token.' });
+        return;
+      }
+      sessions.delete(session.id);
+    }
+    res.setHeader('Set-Cookie', formatCookie(req, 'vivian_sid', '', 0));
     res.json({ ok: true });
   });
 
   app.get('/api/guilds', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
+    const session = getSession(req);
+    if (!session || !session.authenticated) {
       res.status(401).json({ error: 'Discord sign-in required.' });
       return;
     }
-    const guilds: GuildSummary[] = Array.from(guildsStore.values()).map((entry) => ({
-      id: entry.guild.id,
-      name: entry.guild.name,
-      member_count: entry.guild.member_count,
-    }));
+    const guilds: GuildSummary[] = Array.from(guildsStore.values())
+      .filter((entry) => userCanManageGuild(session, entry.guild.id))
+      .map((entry) => ({
+        id: entry.guild.id,
+        name: entry.guild.name,
+        member_count: entry.guild.member_count,
+      }));
     res.json({ guilds });
   });
 
   app.get('/api/guilds/:id', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
+    const session = getSession(req);
+    if (!session || !session.authenticated) {
       res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    if (!userCanManageGuild(session, req.params.id)) {
+      res.status(403).json({ error: 'Manage Server permission required.' });
       return;
     }
     const guild = guildsStore.get(req.params.id);
@@ -728,14 +1115,10 @@ async function startServer() {
   });
 
   app.post('/api/guilds/:id/settings', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
-      res.status(401).json({ error: 'Discord sign-in required.' });
-      return;
-    }
-    const token = req.header('X-CSRF-Token');
-    if (!token || token !== session.csrf) {
-      res.status(403).json({ error: 'Security check failed (invalid CSRF token). Reload and try again.' });
+    const session = requireAuthAndCsrf(req, res);
+    if (!session) return;
+    if (!userCanManageGuild(session, req.params.id)) {
+      res.status(403).json({ error: 'Manage Server permission required.' });
       return;
     }
     const existing = guildsStore.get(req.params.id);
@@ -772,9 +1155,13 @@ async function startServer() {
   });
 
   app.get('/api/guilds/:id/logs', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
+    const session = getSession(req);
+    if (!session || !session.authenticated) {
       res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    if (!userCanManageGuild(session, req.params.id)) {
+      res.status(403).json({ error: 'Manage Server permission required.' });
       return;
     }
     if (!guildsStore.has(req.params.id)) {
@@ -785,9 +1172,13 @@ async function startServer() {
   });
 
   app.get('/api/guilds/:id/music', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
+    const session = getSession(req);
+    if (!session || !session.authenticated) {
       res.status(401).json({ error: 'Discord sign-in required.' });
+      return;
+    }
+    if (!userCanManageGuild(session, req.params.id)) {
+      res.status(403).json({ error: 'Manage Server permission required.' });
       return;
     }
     if (!guildsStore.has(req.params.id)) {
@@ -812,14 +1203,10 @@ async function startServer() {
   });
 
   app.post('/api/guilds/:id/music/action', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
-      res.status(401).json({ error: 'Discord sign-in required.' });
-      return;
-    }
-    const token = req.header('X-CSRF-Token');
-    if (!token || token !== session.csrf) {
-      res.status(403).json({ error: 'Invalid CSRF token.' });
+    const session = requireAuthAndCsrf(req, res);
+    if (!session) return;
+    if (!userCanManageGuild(session, req.params.id)) {
+      res.status(403).json({ error: 'Manage Server permission required.' });
       return;
     }
     const guild = guildsStore.get(req.params.id);
@@ -894,23 +1281,46 @@ async function startServer() {
       case 'set_loop':
         if (body.loop_mode === 'off' || body.loop_mode === 'track' || body.loop_mode === 'queue') {
           state.loop_mode = body.loop_mode;
+        } else {
+          res.status(400).json({ error: 'Invalid loop mode.' });
+          return;
         }
         break;
       case 'enqueue': {
         const rawQuery = typeof body.query === 'string' ? body.query.trim() : '';
-        if (!rawQuery) {
-          res.status(400).json({ error: 'Enter a track name or URL (YouTube, Spotify, Yandex Music, SoundCloud).' });
+        if (!rawQuery || rawQuery.length > 300) {
+          res.status(400).json({
+            error: 'Enter a track name or URL (up to 300 characters).',
+          });
           return;
         }
-        const platform = detectMusicPlatform(rawQuery);
-        const cleanTitle = rawQuery.startsWith('http')
-          ? rawQuery.split('/').filter(Boolean).pop()?.slice(0, 48) || `${platform} Track`
-          : rawQuery;
+        if (state.queue.length >= MAX_QUEUE_TRACKS) {
+          res.status(400).json({ error: `Queue limit reached (${MAX_QUEUE_TRACKS} tracks).` });
+          return;
+        }
+
+        let normalizedSourceUrl = `ytsearch1:${rawQuery}`;
+        let cleanTitle = rawQuery;
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawQuery)) {
+          const safeUrl = validateSafeExternalHttpUrl(rawQuery);
+          if (!safeUrl) {
+            res.status(400).json({
+              error: 'URL must be a public http:// or https:// media link.',
+            });
+            return;
+          }
+          normalizedSourceUrl = safeUrl.href;
+          cleanTitle =
+            safeUrl.pathname.split('/').filter(Boolean).pop()?.slice(0, 48) ||
+            `${detectMusicPlatform(safeUrl.href)} Track`;
+        }
+
+        const platform = detectMusicPlatform(normalizedSourceUrl);
         const newTrack: MusicTrack = {
           id: crypto.randomUUID(),
           title: cleanTitle,
           artist: platform,
-          source_url: rawQuery.startsWith('http') ? rawQuery : `ytsearch1:${rawQuery}`,
+          source_url: normalizedSourceUrl,
           source_platform: platform,
           duration_seconds: 185 + Math.floor(Math.random() * 140),
           requested_by: session.user.display_name,
@@ -928,7 +1338,7 @@ async function startServer() {
         break;
       }
       case 'remove':
-        if (body.track_id) {
+        if (typeof body.track_id === 'string' && body.track_id) {
           state.queue = state.queue.filter((t) => t.id !== body.track_id);
         }
         break;
@@ -943,6 +1353,36 @@ async function startServer() {
     musicStore.set(req.params.id, state);
     saveStateToDisk();
     res.json(state);
+  });
+
+  app.get('/api/public/overview', (req, res) => {
+    let trackedMembers = 0;
+    let totalMessages = 0;
+    let totalCommands = 0;
+    for (const entry of guildsStore.values()) {
+      trackedMembers += entry.stats.tracked_members;
+      totalMessages += entry.stats.messages;
+      totalCommands += entry.stats.commands;
+    }
+    const publicProfilesCount = Object.values(publicProfiles).filter(
+      (p) => guildsStore.get(p.guild.id)?.settings.public_profiles_enabled !== false,
+    ).length;
+    let activeMusicSessions = 0;
+    for (const m of musicStore.values()) {
+      if (m.current && m.is_playing && !m.is_paused) activeMusicSessions += 1;
+    }
+    const host = req.get('host') || `localhost:${PORT}`;
+    const proto = req.protocol || 'http';
+    res.json({
+      oauth_configured: Boolean(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET),
+      redirect_uri: process.env.DISCORD_REDIRECT_URI || `${proto}://${host}/auth/callback`,
+      guilds_count: guildsStore.size,
+      tracked_members: trackedMembers,
+      total_messages: totalMessages,
+      total_commands: totalCommands,
+      public_profiles_count: publicProfilesCount,
+      active_music_sessions: activeMusicSessions,
+    });
   });
 
   app.get('/api/public/directory', (_req, res) => {
@@ -983,16 +1423,8 @@ async function startServer() {
   });
 
   app.post('/api/public/guilds/:guildId/members/:memberId/wall', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
-      res.status(401).json({ error: 'Sign in with Discord to post on walls.' });
-      return;
-    }
-    const token = req.header('X-CSRF-Token');
-    if (!token || token !== session.csrf) {
-      res.status(403).json({ error: 'Invalid CSRF token.' });
-      return;
-    }
+    const session = requireAuthAndCsrf(req, res);
+    if (!session) return;
     const { guildId, memberId } = req.params;
     const guild = guildsStore.get(guildId);
     if (!guild || guild.settings.public_profiles_enabled === false) {
@@ -1028,17 +1460,14 @@ async function startServer() {
   });
 
   app.post('/api/public/guilds/:guildId/members/:memberId/wall/:postId/like', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
-      res.status(401).json({ error: 'Sign in with Discord to like posts.' });
-      return;
-    }
-    const token = req.header('X-CSRF-Token');
-    if (!token || token !== session.csrf) {
-      res.status(403).json({ error: 'Invalid CSRF token.' });
-      return;
-    }
+    const session = requireAuthAndCsrf(req, res);
+    if (!session) return;
     const { guildId, memberId, postId } = req.params;
+    const guild = guildsStore.get(guildId);
+    if (!guild || guild.settings.public_profiles_enabled === false) {
+      res.status(403).json({ error: 'Public profiles are disabled on this server.' });
+      return;
+    }
     const profile = publicProfiles[`${guildId}:${memberId}`];
     if (!profile) {
       res.status(404).json({ error: 'Profile not found.' });
@@ -1063,19 +1492,16 @@ async function startServer() {
   });
 
   app.post('/api/public/guilds/:guildId/members/:memberId/profile', (req, res) => {
-    const session = getOrCreateSession(req, res);
-    if (!session.authenticated) {
-      res.status(401).json({ error: 'Discord sign-in required.' });
-      return;
-    }
-    const token = req.header('X-CSRF-Token');
-    if (!token || token !== session.csrf) {
-      res.status(403).json({ error: 'Invalid CSRF token.' });
-      return;
-    }
+    const session = requireAuthAndCsrf(req, res);
+    if (!session) return;
     const { guildId, memberId } = req.params;
     if (session.user.id !== memberId) {
       res.status(403).json({ error: 'You can only edit your own profile.' });
+      return;
+    }
+    const guild = guildsStore.get(guildId);
+    if (!guild || guild.settings.public_profiles_enabled === false) {
+      res.status(403).json({ error: 'Public profiles are disabled on this server.' });
       return;
     }
     const profile = publicProfiles[`${guildId}:${memberId}`];
@@ -1084,10 +1510,20 @@ async function startServer() {
       return;
     }
     if (typeof req.body?.mood === 'string') {
-      profile.mood = req.body.mood.trim() || null;
+      const mood = req.body.mood.trim();
+      if (mood.length > 60) {
+        res.status(400).json({ error: 'Mood must be 60 characters or fewer.' });
+        return;
+      }
+      profile.mood = mood || null;
     }
     if (typeof req.body?.status_text === 'string') {
-      profile.status_text = req.body.status_text.trim() || null;
+      const statusText = req.body.status_text.trim();
+      if (statusText.length > 200) {
+        res.status(400).json({ error: 'Status text must be 200 characters or fewer.' });
+        return;
+      }
+      profile.status_text = statusText || null;
     }
     saveStateToDisk();
     res.json(profile);

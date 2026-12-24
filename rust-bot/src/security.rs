@@ -919,9 +919,7 @@ async fn gemini_verify_reports(
         lines.join("\n")
     );
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    );
+    let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
     let body = json!({
         "contents": [{
             "role": "user",
@@ -935,6 +933,7 @@ async fn gemini_verify_reports(
 
     let resp = http
         .post(url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .timeout(Duration::from_secs(10))
         .send()

@@ -671,9 +671,66 @@ fn extract_html_meta_content(html: &str, needle: &str) -> Option<String> {
     }
 }
 
+fn is_blocked_internal_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (segs[0] & 0xfe00) == 0xfc00
+                    || (segs[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn validate_safe_external_http_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if is_blocked_internal_host(host) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn validate_vk_url(raw: &str) -> Option<Url> {
+    let parsed = validate_safe_external_http_url(raw)?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if matches!(host.as_str(), "vk.com" | "m.vk.com" | "vk.ru" | "m.vk.ru") {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
 async fn extract_vk_fallback_query(http: &reqwest::Client, vk_url: &str) -> Option<String> {
+    let safe_vk_url = validate_vk_url(vk_url)?;
     let resp = http
-        .get(vk_url)
+        .get(safe_vk_url)
         .header(
             reqwest::header::USER_AGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -846,6 +903,9 @@ pub async fn resolve_track_metadata(
     let platform = detect_platform(&normalized);
 
     if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        if validate_safe_external_http_url(&normalized).is_none() {
+            return Err(anyhow!("Ссылка должна вести на публичный HTTP(S) ресурс."));
+        }
         match nodelink.load_tracks(&normalized).await {
             Ok(resp) => {
                 match extract_first_track(resp, &normalized, platform, requested_by) {

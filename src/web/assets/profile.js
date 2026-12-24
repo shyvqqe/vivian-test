@@ -54,11 +54,19 @@
       document.title = `${data.display_name} · Vivian`;
       document.getElementById('profile-server').textContent = data.guild.name;
       document.getElementById('profile-status').textContent = [data.mood, data.status_text].filter(Boolean).join(' ');
-      const avatar = new URL(data.avatar_url);
       const avatarImage = document.getElementById('profile-avatar');
       avatarImage.removeAttribute('src');
-      if (avatar.protocol === 'https:' && ['cdn.discordapp.com', 'media.discordapp.net'].includes(avatar.hostname)) {
-        avatarImage.src = avatar.href;
+      if (typeof data.avatar_url === 'string' && data.avatar_url.trim()) {
+        try {
+          const avatar = new URL(data.avatar_url, window.location.origin);
+          const isDiscordCdn = avatar.protocol === 'https:' && ['cdn.discordapp.com', 'media.discordapp.net'].includes(avatar.hostname);
+          const isLocalAsset = avatar.origin === window.location.origin && (avatar.pathname.startsWith('/assets/') || avatar.pathname.startsWith('/src/assets/'));
+          if (isDiscordCdn || isLocalAsset) {
+            avatarImage.src = avatar.href;
+          }
+        } catch {
+          // Ignore malformed avatar URLs without interrupting profile rendering.
+        }
       }
       document.getElementById('profile-metrics').replaceChildren();
       appendMetric('Level', data.level); appendMetric('Messages', data.messages);
