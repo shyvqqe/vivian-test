@@ -2,8 +2,8 @@ use crate::cards;
 use crate::commands::{Context, Error};
 use crate::models::{MemberRecord, MemberStub, WallPost};
 use crate::services;
-use chrono::Utc;
-use poise::serenity_prelude::{Attachment, CreateAttachment, CreateEmbed, User};
+use chrono::{Datelike, Utc};
+use poise::serenity_prelude::{Attachment, CreateAttachment, CreateEmbed, User, UserId};
 
 const EMBED_ACCENT: u32 = 0xBFB0D0;
 
@@ -112,6 +112,473 @@ pub async fn profile(
         reply = reply.attachment(CreateAttachment::bytes(bytes, "profile.png"));
     }
     ctx.send(reply.embed(embed)).await?;
+    Ok(())
+}
+
+#[doc = "Render an adaptive frosted glass card synced to your avatar"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn card(
+    ctx: Context<'_>,
+    #[description = "Target member"] user: Option<User>,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    let target = user.as_ref().unwrap_or_else(|| ctx.author());
+    let guild_id = ctx.guild_id().unwrap().to_string();
+    let guild_name_cache = ctx.guild().map(|g| g.name.clone());
+    let state = &ctx.data().state;
+    let (currency, record, rank_pos, guild_name) = {
+        let guard = state.db.read().await;
+        let guild = guard.guilds.get(&guild_id);
+        let currency = guild
+            .map(|g| g.settings.currency_name.clone())
+            .unwrap_or_else(|| "Stardust".to_string());
+        let gname = guild_name_cache
+            .or_else(|| guild.and_then(|g| g.name.clone()))
+            .unwrap_or_else(|| "Discord Server".to_string());
+        let target_id = target.id.to_string();
+        let record = guild
+            .and_then(|g| g.members.get(&target_id))
+            .cloned()
+            .unwrap_or_else(|| MemberRecord {
+                id: target_id.clone(),
+                display_name: target.name.clone(),
+                handle: Some(target.name.clone()),
+                level: 1,
+                xp_required: 150,
+                ..Default::default()
+            });
+        let rank_pos = guild.and_then(|g| {
+            let mut ordered: Vec<(&String, u64)> = g
+                .members
+                .iter()
+                .map(|(id, m)| (id, m.total_xp))
+                .collect();
+            ordered.sort_by(|a, b| b.1.cmp(&a.1));
+            ordered
+                .iter()
+                .position(|(id, _)| *id == &target_id)
+                .map(|idx| idx + 1)
+        });
+        (currency, record, rank_pos, gname)
+    };
+
+    let card_bytes = cards::render_profile_card(
+        &state.http_client,
+        &record,
+        &guild_name,
+        &currency,
+        rank_pos,
+        target.avatar_url().as_deref(),
+    )
+    .await;
+
+    let mut reply = poise::CreateReply::default();
+    if let Some(bytes) = card_bytes {
+        reply = reply.attachment(CreateAttachment::bytes(bytes, "card.png"));
+    } else {
+        reply = reply.content("Не удалось отрисовать карточку.");
+    }
+    ctx.send(reply).await?;
+    Ok(())
+}
+
+fn format_approx_reg_ru(dt: chrono::DateTime<Utc>) -> String {
+    let month = match dt.month() {
+        1 => "Январь",
+        2 => "Февраль",
+        3 => "Март",
+        4 => "Апрель",
+        5 => "Май",
+        6 => "Июнь",
+        7 => "Июль",
+        8 => "Август",
+        9 => "Сентябрь",
+        10 => "Октябрь",
+        11 => "Ноябрь",
+        12 => "Декабрь",
+        _ => "Январь",
+    };
+    format!("Приблизительно {month} {}", dt.year())
+}
+
+#[derive(Default)]
+struct SensorLookup {
+    synced: bool,
+    challenge: bool,
+    name: Option<String>,
+    bio: Option<String>,
+    groups_total: u64,
+    total_messages: u64,
+    group_messages: u64,
+    name_changes: u32,
+    handle_changes: u32,
+    public_groups: Vec<String>,
+}
+
+fn is_valid_snowflake(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 20
+        && !trimmed.starts_with('0')
+        && trimmed.chars().all(|c| c.is_ascii_digit())
+}
+
+fn clean_sensor_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut in_tag = false;
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if in_tag || ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn parse_sensor_value(val: &serde_json::Value) -> SensorLookup {
+    let root = val
+        .pointer("/props/pageProps/user")
+        .or_else(|| val.pointer("/props/pageProps/profile"))
+        .or_else(|| val.pointer("/props/pageProps"))
+        .unwrap_or(val);
+
+    let mut out = SensorLookup {
+        synced: true,
+        ..Default::default()
+    };
+    out.name = root
+        .get("display_name")
+        .or_else(|| root.get("name"))
+        .or_else(|| root.get("global_name"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_sensor_text(s, 64))
+        .filter(|s| !s.is_empty());
+    out.bio = root
+        .get("bio")
+        .or_else(|| root.get("about"))
+        .or_else(|| root.get("status"))
+        .and_then(|v| v.as_str())
+        .map(|s| clean_sensor_text(s, 200))
+        .filter(|s| !s.is_empty());
+    out.groups_total = root
+        .get("groups_total")
+        .or_else(|| root.get("guilds_count"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    out.total_messages = root
+        .get("total_messages")
+        .or_else(|| root.get("messages"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    out.group_messages = root
+        .get("group_messages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    out.name_changes = root
+        .get("name_changes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    out.handle_changes = root
+        .get("handle_changes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+
+    if let Some(arr) = root
+        .get("public_groups")
+        .or_else(|| root.get("groups"))
+        .or_else(|| root.get("guilds"))
+        .or_else(|| root.get("servers"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr.iter().take(25) {
+            let name_opt = item.as_str().or_else(|| {
+                item.get("guild_name")
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("title"))
+                    .and_then(|v| v.as_str())
+            });
+            if let Some(raw_name) = name_opt {
+                let cleaned = clean_sensor_text(raw_name, 80);
+                if !cleaned.is_empty() && !out.public_groups.contains(&cleaned) {
+                    out.public_groups.push(cleaned);
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn query_discord_sensor(id: &str) -> SensorLookup {
+    if !is_valid_snowflake(id) {
+        return SensorLookup::default();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_millis(3500))
+        .build()
+    else {
+        return SensorLookup::default();
+    };
+
+    let endpoints = [
+        format!("https://discord-sensor.com/users/{id}"),
+        format!("https://discord-sensor.com/user/{id}"),
+        format!("https://discord-sensor.com/api/users/{id}"),
+    ];
+    let mut saw_challenge = false;
+
+    for url in endpoints {
+        let req = client
+            .get(&url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .header("Accept", "application/json, text/html;q=0.9")
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+            .header("Referer", "https://discord-sensor.com/");
+        let Ok(resp) = req.send().await else {
+            continue;
+        };
+        if resp.status().as_u16() == 403 {
+            saw_challenge = true;
+            continue;
+        }
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        let slice = &bytes[..bytes.len().min(256 * 1024)];
+        let text = String::from_utf8_lossy(slice);
+        if text.contains("cf_chl_opt") || text.contains("Just a moment") {
+            saw_challenge = true;
+            continue;
+        }
+        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+            return parse_sensor_value(&json_val);
+        }
+        if let Some(start) = text.find("id=\"__NEXT_DATA__\"") {
+            if let Some(gt) = text[start..].find('>') {
+                let rest = &text[start + gt + 1..];
+                if let Some(end) = rest.find("</script>") {
+                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(rest[..end].trim()) {
+                        return parse_sensor_value(&json_val);
+                    }
+                }
+            }
+        }
+    }
+
+    SensorLookup {
+        challenge: saw_challenge,
+        ..Default::default()
+    }
+}
+
+fn snowflake_created_dt(id: &str) -> chrono::DateTime<Utc> {
+    if let Ok(raw) = id.parse::<u64>() {
+        let ms = (raw >> 22).saturating_add(1_420_070_400_000);
+        let secs = (ms / 1000) as i64;
+        if let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) {
+            return dt;
+        }
+    }
+    Utc::now()
+}
+
+#[doc = "Analyze a member via /info @user or numeric ID and sync groups from discord-sensor.com"]
+#[poise::command(slash_command, prefix_command, guild_only)]
+pub async fn info(
+    ctx: Context<'_>,
+    #[description = "Target member (@user)"] user: Option<User>,
+    #[description = "Or numeric Discord ID for discord-sensor.com lookup"] user_id: Option<String>,
+) -> Result<(), Error> {
+    ctx.defer().await?;
+    let explicit_id = user_id
+        .as_deref()
+        .map(|s| {
+            s.trim()
+                .trim_start_matches("<@!")
+                .trim_start_matches("<@")
+                .trim_end_matches('>')
+                .to_string()
+        })
+        .filter(|s| is_valid_snowflake(s));
+
+    let (target_id, fallback_name, avatar_url, created_dt) = if let Some(ref id_str) = explicit_id {
+        let fetched_user = if let Ok(raw_num) = id_str.parse::<u64>() {
+            ctx.http().get_user(UserId::new(raw_num)).await.ok()
+        } else {
+            None
+        };
+        let (fname, av) = if let Some(u) = fetched_user {
+            (
+                u.global_name.clone().unwrap_or_else(|| u.name.clone()),
+                u.avatar_url(),
+            )
+        } else {
+            (
+                format!("User {}", &id_str[id_str.len().saturating_sub(4)..]),
+                None,
+            )
+        };
+        (id_str.clone(), fname, av, snowflake_created_dt(id_str))
+    } else {
+        let target = user.as_ref().unwrap_or_else(|| ctx.author());
+        let dt = chrono::DateTime::from_timestamp(target.id.created_at().unix_timestamp(), 0)
+            .unwrap_or_else(Utc::now);
+        (
+            target.id.to_string(),
+            target
+                .global_name
+                .clone()
+                .unwrap_or_else(|| target.name.clone()),
+            target.avatar_url(),
+            dt,
+        )
+    };
+
+    let reg_label = format_approx_reg_ru(created_dt);
+    let sensor = query_discord_sensor(&target_id).await;
+
+    let (
+        display_name,
+        bio_text,
+        groups_total,
+        total_messages,
+        group_messages,
+        name_changes,
+        handle_changes,
+        public_groups,
+    ) = {
+        let guard = ctx.data().state.db.read().await;
+        let mut groups_total: u64 = 0;
+        let mut total_messages: u64 = 0;
+        let mut name_changes: u32 = 0;
+        let mut handle_changes: u32 = 0;
+        let mut best_name: Option<String> = None;
+        let mut best_bio: Option<String> = None;
+        let mut public_groups: Vec<String> = sensor.public_groups.clone();
+
+        for (gid, guild) in &guard.guilds {
+            if let Some(m) = guild.members.get(&target_id) {
+                groups_total += 1;
+                total_messages = total_messages.saturating_add(m.messages);
+                name_changes = name_changes.saturating_add(m.name_changes);
+                handle_changes = handle_changes.saturating_add(m.handle_changes);
+                if best_name.is_none() && !m.display_name.trim().is_empty() {
+                    best_name = Some(m.display_name.clone());
+                }
+                if best_bio.is_none() {
+                    let candidate = m
+                        .status_text
+                        .as_deref()
+                        .or(m.mood.as_deref())
+                        .unwrap_or("")
+                        .trim();
+                    if !candidate.is_empty() {
+                        best_bio = Some(candidate.to_string());
+                    }
+                }
+                if guild.settings.public_profiles_enabled && m.public_profile {
+                    let gname = guild
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("Server {gid}"));
+                    if !public_groups.iter().any(|existing| existing.eq_ignore_ascii_case(&gname)) {
+                        public_groups.push(gname);
+                    }
+                }
+            }
+        }
+
+        let resolved_name = best_name.or(sensor.name).unwrap_or(fallback_name);
+        let resolved_bio = best_bio
+            .or(sensor.bio)
+            .unwrap_or_else(|| "Не указано".to_string());
+        let merged_groups_total = groups_total
+            .max(public_groups.len() as u64)
+            .max(sensor.groups_total)
+            .max(if explicit_id.is_some() { 0 } else { 1 });
+        let merged_msgs = total_messages.max(sensor.total_messages);
+        let merged_group_msgs = total_messages.max(sensor.group_messages);
+        (
+            resolved_name,
+            resolved_bio,
+            merged_groups_total,
+            merged_msgs,
+            merged_group_msgs,
+            name_changes.max(sensor.name_changes),
+            handle_changes.max(sensor.handle_changes),
+            public_groups,
+        )
+    };
+
+    let groups_section = if public_groups.is_empty() {
+        "Публичных групп не найдено".to_string()
+    } else {
+        public_groups
+            .iter()
+            .map(|g| format!("· {g}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let sensor_url = format!("https://discord-sensor.com/users/{target_id}");
+    let sensor_state_label = if sensor.synced {
+        "Синхронизировано"
+    } else if sensor.challenge {
+        "ID передан (Cloudflare-проверка на сайте)"
+    } else {
+        "ID передан (локальный кэш Vivian)"
+    };
+
+    let body = format!(
+        "🔍 **Анализ собеседника**\n\n\
+         👤  **Имя:**  {display_name}\n\
+         🆔  **ID:**  `{target_id}`\n\
+         💬  **Био:**  {bio_text}\n\
+         📅  **Регистрация:**  {reg_label}\n\
+         🌐  **Discord Sensor:**  [{sensor_state_label}]({sensor_url})\n\n\
+         📊  **Доп. данные:**\n\
+           · Всего групп: **{groups_total}**\n\
+           · Сообщений всего: **{total_messages}**\n\
+           · Сообщений в группах: **{group_messages}**\n\
+           · Смен имени/ника: **{name_changes}/{handle_changes}**\n\n\
+         💬 **Чаты и группы цели:**\n\
+         {groups_section}"
+    );
+
+    let mut embed = CreateEmbed::new()
+        .description(body)
+        .color(EMBED_ACCENT);
+    if let Some(av) = avatar_url {
+        embed = embed.thumbnail(av);
+    }
+
+    ctx.send(poise::CreateReply::default().embed(embed)).await?;
     Ok(())
 }
 
@@ -313,13 +780,15 @@ pub async fn leaderboard(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-#[doc = "Publish or hide your public web profile and update your mood/status"]
+#[doc = "Publish or hide your public web profile and update your handle, mood, track, or bio"]
 #[poise::command(slash_command, prefix_command, guild_only)]
 pub async fn set_profile(
     ctx: Context<'_>,
     #[description = "Make profile visible on web"] public: bool,
     #[description = "Short mood word"] mood: Option<String>,
     #[description = "Profile bio/status"] status: Option<String>,
+    #[description = "Custom @handle"] handle: Option<String>,
+    #[description = "Pinned track (artist — title)"] track: Option<String>,
 ) -> Result<(), Error> {
     let guild_id = ctx.guild_id().unwrap().to_string();
     let user_id = ctx.author().id.to_string();
@@ -338,11 +807,21 @@ pub async fn set_profile(
                 ..Default::default()
             });
         member.public_profile = public;
+        if let Some(h) = handle {
+            let normalized_handle = h.trim().trim_start_matches('@').to_string();
+            if member.handle.as_deref() != Some(normalized_handle.as_str()) {
+                member.handle_changes = member.handle_changes.saturating_add(1);
+            }
+            member.handle = Some(normalized_handle);
+        }
         if let Some(m) = mood {
             member.mood = Some(m);
         }
         if let Some(s) = status {
             member.status_text = Some(s);
+        }
+        if let Some(t) = track {
+            member.pinned_track = Some(t);
         }
     }
     let _ = state.persist().await;

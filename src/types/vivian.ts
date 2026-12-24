@@ -67,6 +67,7 @@ export interface SessionResponse {
 export interface MemberStub {
   id: string;
   display_name: string;
+  handle?: string;
 }
 
 export interface WallComment {
@@ -88,9 +89,15 @@ export interface WallPost {
 
 export type BadgeInput = string | { name: string; id?: string };
 
+export interface PinnedTrack {
+  artist: string;
+  title: string;
+}
+
 export interface PublicProfileData {
   id: string;
   display_name: string;
+  handle?: string | null;
   avatar_url?: string | null;
   guild: {
     id: string;
@@ -98,12 +105,16 @@ export interface PublicProfileData {
   };
   mood?: string | null;
   status_text?: string | null;
+  pinned_track?: PinnedTrack | null;
   level: number;
   messages: number;
   total_xp: number;
   friend_count: number;
   xp_into: number;
   xp_required: number;
+  registered_at?: string | null;
+  name_changes?: number;
+  handle_changes?: number;
   badges?: BadgeInput[];
   economy?: {
     badges?: BadgeInput[];
@@ -113,6 +124,33 @@ export interface PublicProfileData {
   relationship?: MemberStub | null;
   friends?: MemberStub[];
   wall?: WallPost[];
+}
+
+export interface UserInfoGroupEntry {
+  guild_id: string;
+  guild_name: string;
+  member_id: string;
+  source?: 'vivian' | 'discord-sensor.com';
+}
+
+export interface UserInfoDossier {
+  id: string;
+  name: string;
+  handle: string | null;
+  avatar_url: string | null;
+  bio: string | null;
+  registered_label: string;
+  groups_total: number;
+  total_messages: number;
+  group_messages: number;
+  name_changes: number;
+  handle_changes: number;
+  public_groups: UserInfoGroupEntry[];
+  primary_public_guild_id: string | null;
+  sensor_url: string;
+  sensor_status: 'synced' | 'challenge' | 'unavailable';
+  sensor_status_text: string;
+  sensor_checked_at: string;
 }
 
 export type LoopMode = 'off' | 'track' | 'queue';
@@ -157,4 +195,28 @@ export interface PublicOverview {
   total_commands: number;
   public_profiles_count: number;
   active_music_sessions: number;
+}
+
+export type GameKind = 'chess' | 'checkers' | 'connect4' | 'tictactoe';
+
+export interface GameStatsRecord {
+  wins: number;
+  losses: number;
+  draws: number;
+}
+
+export interface GameMediaReaction {
+  id: string;
+  title: string;
+  kind: 'gif' | 'video' | 'preset';
+  url?: string | null;
+  preset_id?: string | null;
+  author_name: string;
+  game_kind: GameKind;
+  created_at: string;
+}
+
+export interface GamesStateResponse {
+  records: Record<GameKind, GameStatsRecord>;
+  media_feed: GameMediaReaction[];
 }

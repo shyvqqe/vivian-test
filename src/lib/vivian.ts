@@ -18,7 +18,19 @@ export const SETTING_CATEGORY_ORDER: SettingCategory[] = [
 ];
 
 const SNOWFLAKE_RE = /^[1-9][0-9]{0,19}$/;
-const ALLOWED_AVATAR_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
+const ALLOWED_AVATAR_HOSTS = new Set([
+  'cdn.discordapp.com',
+  'media.discordapp.net',
+  'media.tenor.com',
+  'c.tenor.com',
+  'i.giphy.com',
+  'media.giphy.com',
+  'i.imgur.com',
+]);
+
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_DATA_VIDEO_RE = /^data:video\/(mp4|webm);base64,[A-Za-z0-9+/=]+$/i;
+const LIVE_AVATAR_PRESET_RE = /^live:(sunrise|ocean|emerald|cyber|amber)$/i;
 
 export function formatSettingLabel(key: string): string {
   const cleaned = key.replace(/_ids?$/, '').replaceAll('_', ' ').trim();
@@ -297,6 +309,14 @@ export function isValidSnowflake(value: string): boolean {
   return SNOWFLAKE_RE.test(value.trim());
 }
 
+export const DISCORD_SENSOR_ORIGIN = 'https://discord-sensor.com';
+
+export function buildDiscordSensorUrl(rawId: string): string | null {
+  const id = extractSnowflakeInput(rawId);
+  if (!SNOWFLAKE_RE.test(id)) return null;
+  return `${DISCORD_SENSOR_ORIGIN}/users/${id}`;
+}
+
 export function extractSnowflakeInput(raw: string): string {
   const trimmed = raw.trim();
   if (SNOWFLAKE_RE.test(trimmed)) return trimmed;
@@ -327,7 +347,17 @@ export function sanitizePublicUrl(raw: unknown, fallback = '/'): string {
 export function sanitizeAvatarUrl(raw: unknown): string | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   const trimmed = raw.trim();
-  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/')) {
+  if (
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/public/assets/')
+  ) {
+    return trimmed;
+  }
+  if (LIVE_AVATAR_PRESET_RE.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  if (trimmed.length <= 2_200_000 && (SAFE_DATA_IMAGE_RE.test(trimmed) || SAFE_DATA_VIDEO_RE.test(trimmed))) {
     return trimmed;
   }
   try {
@@ -339,6 +369,50 @@ export function sanitizeAvatarUrl(raw: unknown): string | null {
     return null;
   }
   return null;
+}
+
+export function sanitizeMediaUrl(raw: unknown): { url: string; kind: 'gif' | 'video' } | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length <= 3_000_000 && SAFE_DATA_VIDEO_RE.test(trimmed)) {
+    return { url: trimmed, kind: 'video' };
+  }
+  if (trimmed.length <= 3_000_000 && SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return { url: trimmed, kind: 'gif' };
+  }
+  if (
+    (trimmed.startsWith('/src/assets/') ||
+      trimmed.startsWith('/assets/') ||
+      trimmed.startsWith('/public/assets/')) &&
+    !trimmed.includes('..')
+  ) {
+    const lower = trimmed.toLowerCase();
+    const kind = lower.endsWith('.mp4') || lower.endsWith('.webm') ? 'video' : 'gif';
+    return { url: trimmed, kind };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' && ALLOWED_AVATAR_HOSTS.has(parsed.hostname)) {
+      const lower = parsed.pathname.toLowerCase();
+      const kind = lower.endsWith('.mp4') || lower.endsWith('.webm') ? 'video' : 'gif';
+      return { url: parsed.href, kind };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function isVideoSource(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return (
+    lower.startsWith('data:video/') ||
+    lower.endsWith('.mp4') ||
+    lower.endsWith('.webm') ||
+    lower.includes('.mp4?') ||
+    lower.includes('.webm?')
+  );
 }
 
 export interface XpProgress {

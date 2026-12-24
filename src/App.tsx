@@ -4,10 +4,26 @@ import { TopBar, type AppView } from './components/TopBar';
 import { DashboardView } from './components/DashboardView';
 import { MusicView } from './components/MusicView';
 import { ProfileView } from './components/ProfileView';
+import { GamesView } from './components/GamesView';
 import type { SessionResponse } from './types/vivian';
 
-function readInitialRoute(): { view: AppView; guildId?: string; memberId?: string } {
+function readInitialRoute(): {
+  view: AppView;
+  guildId?: string;
+  memberId?: string;
+  infoQuery?: string;
+} {
   const params = new URLSearchParams(window.location.search);
+  const pathname = window.location.pathname.toLowerCase();
+  if (pathname === '/game' || pathname === '/games') {
+    return { view: 'games' };
+  }
+  if (pathname === '/info') {
+    return { view: 'profiles', infoQuery: params.get('q') ?? '@youki' };
+  }
+  if (pathname === '/card' || pathname === '/cards') {
+    return { view: 'profiles' };
+  }
   const pathMatch = window.location.pathname.match(
     /^\/profile\/([1-9][0-9]{0,19})\/([1-9][0-9]{0,19})$/,
   );
@@ -20,7 +36,13 @@ function readInitialRoute(): { view: AppView; guildId?: string; memberId?: strin
   if (viewParam === 'music') {
     return { view: 'music', guildId: guildParam };
   }
-  if (viewParam === 'profiles' || (guildParam && memberParam)) {
+  if (viewParam === 'games' || viewParam === 'game') {
+    return { view: 'games' };
+  }
+  if (viewParam === 'info') {
+    return { view: 'profiles', infoQuery: params.get('q') ?? '@youki' };
+  }
+  if (viewParam === 'profiles' || viewParam === 'card' || (guildParam && memberParam)) {
     return { view: 'profiles', guildId: guildParam, memberId: memberParam };
   }
   return { view: 'dashboard', guildId: guildParam, memberId: memberParam };
@@ -29,9 +51,14 @@ function readInitialRoute(): { view: AppView; guildId?: string; memberId?: strin
 export default function App() {
   const initial = readInitialRoute();
   const [activeView, setActiveView] = useState<AppView>(initial.view);
-  const [profileTarget, setProfileTarget] = useState<{ guildId?: string; memberId?: string }>({
+  const [profileTarget, setProfileTarget] = useState<{
+    guildId?: string;
+    memberId?: string;
+    infoQuery?: string;
+  }>({
     guildId: initial.guildId,
     memberId: initial.memberId,
+    infoQuery: initial.infoQuery,
   });
   const [sessionReady, setSessionReady] = useState<boolean>(false);
   const [authenticated, setAuthenticated] = useState<boolean>(false);
@@ -67,12 +94,17 @@ export default function App() {
   const handleNavigate = useCallback((view: AppView) => {
     setActiveView(view);
     const url = new URL(window.location.href);
+    url.pathname = view === 'games' ? '/game' : '/';
     url.searchParams.set('view', view);
     if (view !== 'profiles') {
       url.searchParams.delete('guild');
       url.searchParams.delete('member');
       document.title =
-        view === 'music' ? 'Vivian — Music Queue' : 'Vivian — Community Dashboard';
+        view === 'music'
+          ? 'Vivian — Music Queue'
+          : view === 'games'
+            ? 'Vivian — /game Arena & Media'
+            : 'Vivian — Community Dashboard';
     }
     window.history.replaceState(null, '', url.toString());
   }, []);
@@ -163,10 +195,15 @@ export default function App() {
         <ProfileView
           initialGuildId={profileTarget.guildId}
           initialMemberId={profileTarget.memberId}
+          initialInfoQuery={profileTarget.infoQuery}
           authenticated={authenticated}
           csrf={csrf}
           currentUserId={currentUserId}
         />
+      )}
+
+      {activeView === 'games' && (
+        <GamesView authenticated={authenticated} csrf={csrf} />
       )}
     </div>
   );

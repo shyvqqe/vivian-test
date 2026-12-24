@@ -531,9 +531,7 @@ pub async fn ask(
         return Ok(());
     };
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    );
+    let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
     let body = json!({
         "contents": [{ "parts": [{ "text": prompt }] }]
     });
@@ -542,6 +540,7 @@ pub async fn ask(
         .state
         .http_client
         .post(url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await?;

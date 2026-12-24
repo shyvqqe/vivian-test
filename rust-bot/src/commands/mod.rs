@@ -2,6 +2,7 @@ pub mod admin;
 pub mod backup;
 pub mod casino;
 pub mod community;
+pub mod games;
 pub mod moderation;
 pub mod music;
 pub mod roles;

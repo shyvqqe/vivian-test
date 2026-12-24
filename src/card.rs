@@ -151,28 +151,55 @@ pub fn render(
     avatar: Option<&[u8]>,
     background: CardBackground,
 ) -> Result<Vec<u8>> {
+    let decoded_avatar = avatar.and_then(decode_avatar);
+    let adaptive_bg = if let Some(ref img) = decoded_avatar {
+        let thumb = imageops::resize(img, 16, 16, imageops::FilterType::Triangle);
+        let (mut sr, mut sg, mut sb, mut count) = (0_u32, 0_u32, 0_u32, 0_u32);
+        for px in thumb.pixels() {
+            if px.0[3] > 60 {
+                sr += u32::from(px.0[0]);
+                sg += u32::from(px.0[1]);
+                sb += u32::from(px.0[2]);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let avg = [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8];
+            let end = [
+                ((u16::from(avg[0]) * 6 + 24 * 4) / 10) as u8,
+                ((u16::from(avg[1]) * 6 + 20 * 4) / 10) as u8,
+                ((u16::from(avg[2]) * 6 + 26 * 4) / 10) as u8,
+            ];
+            CardBackground { start: avg, end }
+        } else {
+            background
+        }
+    } else {
+        background
+    };
+
     let mut image = RgbaImage::from_fn(WIDTH, HEIGHT, |x, y| {
         let horizontal = x as f32 / (WIDTH - 1) as f32;
         let vertical = y as f32 / (HEIGHT - 1) as f32;
         let blend = (horizontal * 0.68 + vertical * 0.32).clamp(0.0, 1.0);
         Rgba([
-            interpolate(background.start[0], background.end[0], blend),
-            interpolate(background.start[1], background.end[1], blend),
-            interpolate(background.start[2], background.end[2], blend),
+            interpolate(adaptive_bg.start[0], adaptive_bg.end[0], blend),
+            interpolate(adaptive_bg.start[1], adaptive_bg.end[1], blend),
+            interpolate(adaptive_bg.start[2], adaptive_bg.end[2], blend),
             255,
         ])
     });
     clip_canvas_corners(&mut image, 25, Rgba([19, 21, 25, 255]));
 
-    // The member side stays fully color-backed; the stats panel uses a dark surface for contrast.
-    fill_rounded_rect(&mut image, 350, 22, 632, 356, 23, Rgba([26, 28, 33, 255]));
-    fill_rounded_rect(&mut image, 366, 38, 600, 117, 17, Rgba([34, 36, 41, 255]));
-    fill_rounded_rect(&mut image, 366, 169, 600, 193, 17, Rgba([34, 36, 41, 255]));
+    // Frosted dark glass stats panel instead of rigid opaque split
+    fill_rounded_rect(&mut image, 350, 22, 632, 356, 26, Rgba([22, 20, 26, 215]));
+    fill_rounded_rect(&mut image, 366, 38, 600, 117, 18, Rgba([36, 32, 42, 220]));
+    fill_rounded_rect(&mut image, 366, 169, 600, 193, 18, Rgba([36, 32, 42, 220]));
 
     let display_name = single_line(stats.name);
     let username = single_line(stats.username);
     let status = single_line(stats.status);
-    let name_color = contrast_color(background);
+    let name_color = contrast_color(adaptive_bg);
     let detail_color = Rgba([name_color.0[0], name_color.0[1], name_color.0[2], 218]);
     draw_text(
         &mut image,

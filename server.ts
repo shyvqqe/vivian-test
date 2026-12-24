@@ -4,6 +4,9 @@ import path from 'node:path';
 import express from 'express';
 import type {
   AuditLogEntry,
+  GameKind,
+  GameMediaReaction,
+  GamesStateResponse,
   GuildPayload,
   GuildSettings,
   GuildSummary,
@@ -11,8 +14,19 @@ import type {
   MusicState,
   MusicTrack,
   PublicProfileData,
+  UserInfoDossier,
+  UserInfoGroupEntry,
 } from './src/types/vivian.ts';
-import { detectMusicPlatform, MAX_SETTINGS_PATCH_KEYS } from './src/lib/vivian.ts';
+import {
+  buildDiscordSensorUrl,
+  detectMusicPlatform,
+  DISCORD_SENSOR_ORIGIN,
+  extractSnowflakeInput,
+  isValidSnowflake,
+  MAX_SETTINGS_PATCH_KEYS,
+  sanitizeAvatarUrl,
+  sanitizeMediaUrl,
+} from './src/lib/vivian.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -43,6 +57,7 @@ interface PersistedWebState {
   music: Record<string, MusicState>;
   auditLogs: Record<string, AuditLogEntry[]>;
   publicProfiles: Record<string, PublicProfileData>;
+  games: GamesStateResponse;
 }
 
 const sessions = new Map<string, SessionRecord>();
@@ -252,6 +267,283 @@ function validateSafeExternalHttpUrl(raw: string): URL | null {
       return null;
     }
     return parsed;
+  } catch {
+    return null;
+  }
+}
+
+interface DiscordSensorLookupResult {
+  sensor_url: string;
+  sensor_status: 'synced' | 'challenge' | 'unavailable';
+  sensor_status_text: string;
+  sensor_checked_at: string;
+  name?: string;
+  handle?: string;
+  bio?: string;
+  groups_total?: number;
+  total_messages?: number;
+  group_messages?: number;
+  name_changes?: number;
+  handle_changes?: number;
+  public_groups: UserInfoGroupEntry[];
+}
+
+const SENSOR_CACHE_TTL_MS = 60 * 1000;
+const SENSOR_MAX_BYTES = 256 * 1024;
+const sensorCache = new Map<string, { expiresAt: number; result: DiscordSensorLookupResult }>();
+
+function cleanPlainSensorText(raw: unknown, maxLen = 180): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - total;
+      if (remaining <= 0) break;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+}
+
+function extractSensorJsonPayload(rawBody: string): Record<string, unknown> | null {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  const nextDataMatch = trimmed.match(
+    /<script[^>]+id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i,
+  );
+  if (nextDataMatch?.[1]) {
+    try {
+      const nextJson = JSON.parse(nextDataMatch[1]) as {
+        props?: { pageProps?: Record<string, unknown> };
+      };
+      const pageProps = nextJson?.props?.pageProps;
+      if (pageProps && typeof pageProps === 'object') {
+        return (
+          (pageProps.user as Record<string, unknown> | undefined) ??
+          (pageProps.profile as Record<string, unknown> | undefined) ??
+          pageProps
+        );
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseSensorGroups(payload: Record<string, unknown>, memberId: string): UserInfoGroupEntry[] {
+  const rawList =
+    (Array.isArray(payload.public_groups) && payload.public_groups) ||
+    (Array.isArray(payload.groups) && payload.groups) ||
+    (Array.isArray(payload.guilds) && payload.guilds) ||
+    (Array.isArray(payload.servers) && payload.servers) ||
+    [];
+  const out: UserInfoGroupEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList.slice(0, 25)) {
+    if (typeof item === 'string') {
+      const name = cleanPlainSensorText(item, 80);
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        out.push({
+          guild_id: `sensor:${out.length + 1}`,
+          guild_name: name,
+          member_id: memberId,
+          source: 'discord-sensor.com',
+        });
+      }
+      continue;
+    }
+    if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      const rawId = String(rec.guild_id ?? rec.id ?? '').trim();
+      const gid = isValidSnowflake(rawId) ? rawId : `sensor:${out.length + 1}`;
+      const gname = cleanPlainSensorText(rec.guild_name ?? rec.name ?? rec.title, 80);
+      if (gname && !seen.has(gname.toLowerCase())) {
+        seen.add(gname.toLowerCase());
+        out.push({
+          guild_id: gid,
+          guild_name: gname,
+          member_id: memberId,
+          source: 'discord-sensor.com',
+        });
+      }
+    }
+  }
+  return out;
+}
+
+async function fetchDiscordSensorDossier(rawId: string): Promise<DiscordSensorLookupResult> {
+  const sensorUrl = buildDiscordSensorUrl(rawId) ?? `${DISCORD_SENSOR_ORIGIN}/`;
+  const checkedAt = new Date().toISOString();
+  if (!isValidSnowflake(rawId)) {
+    return {
+      sensor_url: sensorUrl,
+      sensor_status: 'unavailable',
+      sensor_status_text: 'Требуется корректный числовой Discord ID.',
+      sensor_checked_at: checkedAt,
+      public_groups: [],
+    };
+  }
+
+  const cached = sensorCache.get(rawId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.result;
+  }
+
+  const candidateEndpoints = [
+    `${DISCORD_SENSOR_ORIGIN}/users/${rawId}`,
+    `${DISCORD_SENSOR_ORIGIN}/user/${rawId}`,
+    `${DISCORD_SENSOR_ORIGIN}/api/users/${rawId}`,
+  ];
+  let sawChallenge = false;
+
+  for (const endpoint of candidateEndpoints) {
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'application/json, text/html;q=0.9',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+        Referer: `${DISCORD_SENSOR_ORIGIN}/`,
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      };
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(3500),
+        headers,
+      });
+
+      if (res.status === 403 || res.headers.get('cf-mitigated') === 'challenge') {
+        sawChallenge = true;
+        continue;
+      }
+      if (!res.ok) {
+        continue;
+      }
+
+      const body = await readBoundedText(res, SENSOR_MAX_BYTES);
+      if (/just a moment|cf_chl_opt/i.test(body)) {
+        sawChallenge = true;
+        continue;
+      }
+
+      const payload = extractSensorJsonPayload(body);
+      if (payload) {
+        const parsedGroups = parseSensorGroups(payload, rawId);
+        const result: DiscordSensorLookupResult = {
+          sensor_url: sensorUrl,
+          sensor_status: 'synced',
+          sensor_status_text: 'Данные получены с discord-sensor.com по ID.',
+          sensor_checked_at: checkedAt,
+          name: cleanPlainSensorText(payload.display_name ?? payload.name ?? payload.global_name, 64) || undefined,
+          handle: cleanPlainSensorText(payload.username ?? payload.handle, 32) || undefined,
+          bio: cleanPlainSensorText(payload.bio ?? payload.about ?? payload.status, 200) || undefined,
+          groups_total: Number.isFinite(Number(payload.groups_total ?? payload.guilds_count))
+            ? Math.max(0, Math.floor(Number(payload.groups_total ?? payload.guilds_count)))
+            : undefined,
+          total_messages: Number.isFinite(Number(payload.total_messages ?? payload.messages))
+            ? Math.max(0, Math.floor(Number(payload.total_messages ?? payload.messages)))
+            : undefined,
+          group_messages: Number.isFinite(Number(payload.group_messages))
+            ? Math.max(0, Math.floor(Number(payload.group_messages)))
+            : undefined,
+          name_changes: Number.isFinite(Number(payload.name_changes))
+            ? Math.max(0, Math.floor(Number(payload.name_changes)))
+            : undefined,
+          handle_changes: Number.isFinite(Number(payload.handle_changes))
+            ? Math.max(0, Math.floor(Number(payload.handle_changes)))
+            : undefined,
+          public_groups: parsedGroups,
+        };
+        if (sensorCache.size >= 500) {
+          const oldest = sensorCache.keys().next().value;
+          if (oldest) sensorCache.delete(oldest);
+        }
+        sensorCache.set(rawId, { expiresAt: Date.now() + SENSOR_CACHE_TTL_MS, result });
+        return result;
+      }
+    } catch {
+      // Timeout or network error — try next endpoint or return graceful fallback.
+    }
+  }
+
+  const fallback: DiscordSensorLookupResult = {
+    sensor_url: sensorUrl,
+    sensor_status: sawChallenge ? 'challenge' : 'unavailable',
+    sensor_status_text: sawChallenge
+      ? 'ID отправлен на discord-sensor.com (без API-ключа) — откройте ссылку рядом, если требуется браузерная проверка сайта.'
+      : 'ID отправлен на discord-sensor.com (без API-ключа) — показаны доступные данные Vivian.',
+    sensor_checked_at: checkedAt,
+    public_groups: [],
+  };
+  sensorCache.set(rawId, { expiresAt: Date.now() + 20_000, result: fallback });
+  return fallback;
+}
+
+async function fetchDiscordPublicUserMeta(
+  rawId: string,
+): Promise<{ name?: string; handle?: string; avatar_url?: string } | null> {
+  if (!isValidSnowflake(rawId)) return null;
+  const botToken = process.env.DISCORD_TOKEN?.trim();
+  if (!botToken) return null;
+  try {
+    const res = await fetch(`https://discord.com/api/v10/users/${rawId}`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(2500),
+      headers: {
+        Authorization: `Bot ${botToken}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      id?: string;
+      username?: string;
+      global_name?: string | null;
+      avatar?: string | null;
+    };
+    const avatarHash = typeof data.avatar === 'string' && /^[a-zA-Z0-9_]+$/.test(data.avatar) ? data.avatar : null;
+    const avatarExt = avatarHash?.startsWith('a_') ? 'gif' : 'png';
+    return {
+      name: cleanPlainSensorText(data.global_name || data.username, 64) || undefined,
+      handle: cleanPlainSensorText(data.username, 32) || undefined,
+      avatar_url: avatarHash ? `https://cdn.discordapp.com/avatars/${rawId}/${avatarHash}.${avatarExt}?size=256` : undefined,
+    };
   } catch {
     return null;
   }
@@ -530,10 +822,15 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
     '108492019482710016:90128471928371001': {
       id: '90128471928371001',
       display_name: 'Elena Rostova',
+      handle: 'elena.r',
       avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
       guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
-      mood: 'Calm',
+      mood: 'амнезия',
       status_text: 'Archiving ambient vinyl sets and tending the night lounge.',
+      pinned_track: { artist: 'huzzy b', title: 'любовь / война' },
+      registered_at: '2023-05-14T10:00:00Z',
+      name_changes: 2,
+      handle_changes: 1,
       level: 24,
       messages: 18420,
       total_xp: 64890,
@@ -546,15 +843,15 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
         balance: 4820,
         currency_name: 'Stardust',
       },
-      relationship: { id: '90128471928371002', display_name: 'Marcus Vance' },
+      relationship: { id: '90128471928371002', display_name: 'Marcus Vance', handle: 'marcus.v' },
       friends: [
-        { id: '90128471928371002', display_name: 'Marcus Vance' },
-        { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+        { id: '90128471928371002', display_name: 'Marcus Vance', handle: 'marcus.v' },
+        { id: '90128471928371003', display_name: 'Soren Lindqvist', handle: 'soren.l' },
       ],
       wall: [
         {
           id: 'w1',
-          author: { id: '90128471928371002', display_name: 'Marcus Vance' },
+          author: { id: '90128471928371002', display_name: 'Marcus Vance', handle: 'marcus.v' },
           text: 'Left the new tape loop recordings in #showcase.\nLet me know if the track order flows better for tonight.',
           likes: 9,
           liked_by: [],
@@ -562,7 +859,7 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
           comments: [
             {
               id: 'c1',
-              author: { id: '90128471928371001', display_name: 'Elena Rostova' },
+              author: { id: '90128471928371001', display_name: 'Elena Rostova', handle: 'elena.r' },
               text: 'Side B transitions are spotless. Queued it for 23:00.',
               created_at: '2026-12-11T21:29:00Z',
             },
@@ -570,7 +867,7 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
         },
         {
           id: 'w2',
-          author: { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+          author: { id: '90128471928371003', display_name: 'Soren Lindqvist', handle: 'soren.l' },
           text: 'Thanks for updating the quiet hours schedule before finals week!',
           likes: 4,
           liked_by: [],
@@ -581,10 +878,15 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
     '108492019482710016:90128471928371002': {
       id: '90128471928371002',
       display_name: 'Marcus Vance',
+      handle: 'marcus.v',
       avatar_url: '/src/assets/images/avatar_member_marcus_1797099017008.jpg',
       guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
-      mood: 'Focused',
+      mood: 'focused',
       status_text: 'Mastering reel-to-reel loops & documenting analog synths.',
+      pinned_track: { artist: 'Hiroshi Yoshimura', title: 'Wet Land' },
+      registered_at: '2024-01-18T14:30:00Z',
+      name_changes: 1,
+      handle_changes: 0,
       level: 19,
       messages: 11204,
       total_xp: 41320,
@@ -597,15 +899,15 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
         balance: 2190,
         currency_name: 'Stardust',
       },
-      relationship: { id: '90128471928371001', display_name: 'Elena Rostova' },
+      relationship: { id: '90128471928371001', display_name: 'Elena Rostova', handle: 'elena.r' },
       friends: [
-        { id: '90128471928371001', display_name: 'Elena Rostova' },
-        { id: '90128471928371003', display_name: 'Soren Lindqvist' },
+        { id: '90128471928371001', display_name: 'Elena Rostova', handle: 'elena.r' },
+        { id: '90128471928371003', display_name: 'Soren Lindqvist', handle: 'soren.l' },
       ],
       wall: [
         {
           id: 'w3',
-          author: { id: '90128471928371001', display_name: 'Elena Rostova' },
+          author: { id: '90128471928371001', display_name: 'Elena Rostova', handle: 'elena.r' },
           text: 'Sunday listening session starts an hour earlier this week.',
           likes: 6,
           liked_by: [],
@@ -616,10 +918,15 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
     '108492019482710016:90128471928371003': {
       id: '90128471928371003',
       display_name: 'Soren Lindqvist',
+      handle: 'soren.l',
       avatar_url: '/src/assets/images/avatar_member_soren_1797099016288.jpg',
       guild: { id: '108492019482710016', name: 'Nocturne Atelier' },
-      mood: 'Listening',
+      mood: 'listening',
       status_text: 'Late winter sketchbook & warm espresso.',
+      pinned_track: { artist: 'Ryo Fukui', title: 'Scenery' },
+      registered_at: '2024-08-03T09:15:00Z',
+      name_changes: 0,
+      handle_changes: 1,
       level: 15,
       messages: 6830,
       total_xp: 27400,
@@ -634,18 +941,23 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
       },
       relationship: null,
       friends: [
-        { id: '90128471928371001', display_name: 'Elena Rostova' },
-        { id: '90128471928371002', display_name: 'Marcus Vance' },
+        { id: '90128471928371001', display_name: 'Elena Rostova', handle: 'elena.r' },
+        { id: '90128471928371002', display_name: 'Marcus Vance', handle: 'marcus.v' },
       ],
       wall: [],
     },
     '209184720194810240:90128471928371001': {
       id: '90128471928371001',
       display_name: 'Elena Rostova',
+      handle: 'elena.r',
       avatar_url: '/src/assets/images/avatar_member_elena_1797099015516.jpg',
       guild: { id: '209184720194810240', name: 'Velvet & Vinyl' },
-      mood: 'Crate Digging',
+      mood: 'crate digging',
       status_text: '70s Japanese jazz pressings and quiet Sundays.',
+      pinned_track: { artist: 'Casiopea', title: 'Mint Jams' },
+      registered_at: '2023-05-14T10:00:00Z',
+      name_changes: 1,
+      handle_changes: 0,
       level: 12,
       messages: 3420,
       total_xp: 16210,
@@ -659,11 +971,11 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
         currency_name: 'Pressings',
       },
       relationship: null,
-      friends: [{ id: '90128471928371002', display_name: 'Marcus Vance' }],
+      friends: [{ id: '90128471928371002', display_name: 'Marcus Vance', handle: 'marcus.v' }],
       wall: [
         {
           id: 'w4',
-          author: { id: '90128471928371002', display_name: 'Marcus Vance' },
+          author: { id: '90128471928371002', display_name: 'Marcus Vance', handle: 'marcus.v' },
           text: 'That Hiroshi Yoshimura reissue sounds unreal on Turntable A.',
           likes: 5,
           liked_by: [],
@@ -671,6 +983,68 @@ function createInitialProfiles(): Record<string, PublicProfileData> {
         },
       ],
     },
+    '310482910482910464:8852533129': {
+      id: '8852533129',
+      display_name: 'youki',
+      handle: 'youki',
+      avatar_url: null,
+      guild: { id: '310482910482910464', name: 'Quiet Study Hall' },
+      mood: null,
+      status_text: 'остыла кровь снаружи, слизывай и чувствуй || @stopvamp',
+      pinned_track: { artist: 'stopvamp', title: 'nocturne' },
+      registered_at: '2023-11-10T12:00:00Z',
+      name_changes: 3,
+      handle_changes: 0,
+      level: 1,
+      messages: 1,
+      total_xp: 20,
+      friend_count: 0,
+      xp_into: 20,
+      xp_required: 150,
+      badges: [],
+      friends: [],
+      wall: [],
+    },
+  };
+}
+
+function createInitialGamesState(): GamesStateResponse {
+  return {
+    records: {
+      chess: { wins: 6, losses: 2, draws: 1 },
+      checkers: { wins: 9, losses: 3, draws: 0 },
+      connect4: { wins: 12, losses: 4, draws: 2 },
+      tictactoe: { wins: 14, losses: 1, draws: 5 },
+    },
+    media_feed: [
+      {
+        id: 'gm-1',
+        title: 'Шах и мат · Ночной салют',
+        kind: 'preset',
+        preset_id: 'checkmate-spark',
+        author_name: 'Vivian Arena',
+        game_kind: 'chess',
+        created_at: '2026-12-12T20:15:00Z',
+      },
+      {
+        id: 'gm-2',
+        title: 'Дамка в атаке · Synth Loop',
+        kind: 'preset',
+        preset_id: 'neon-crown',
+        author_name: 'Elena Rostova',
+        game_kind: 'checkers',
+        created_at: '2026-12-12T20:08:00Z',
+      },
+      {
+        id: 'gm-3',
+        title: 'GG Wave · Vinyl Glow',
+        kind: 'preset',
+        preset_id: 'vinyl-gg',
+        author_name: 'Marcus Vance',
+        game_kind: 'connect4',
+        created_at: '2026-12-12T19:50:00Z',
+      },
+    ],
   };
 }
 
@@ -688,11 +1062,21 @@ function loadState(): PersistedWebState {
           guilds[gid] = defGuild;
         }
       }
+      const profiles = parsed.publicProfiles ?? createInitialProfiles();
+      const defaultProfiles = createInitialProfiles();
+      for (const [key, defProfile] of Object.entries(defaultProfiles)) {
+        if (profiles[key]) {
+          profiles[key] = { ...defProfile, ...profiles[key] };
+        } else {
+          profiles[key] = defProfile;
+        }
+      }
       return {
         guilds,
         music: parsed.music ?? createInitialMusic(),
         auditLogs: parsed.auditLogs ?? createInitialLogs(),
-        publicProfiles: parsed.publicProfiles ?? createInitialProfiles(),
+        publicProfiles: profiles,
+        games: parsed.games ?? createInitialGamesState(),
       };
     }
   } catch {
@@ -703,6 +1087,7 @@ function loadState(): PersistedWebState {
     music: createInitialMusic(),
     auditLogs: createInitialLogs(),
     publicProfiles: createInitialProfiles(),
+    games: createInitialGamesState(),
   };
 }
 
@@ -711,6 +1096,7 @@ const guildsStore = new Map<string, GuildPayload>(Object.entries(persisted.guild
 const musicStore = new Map<string, MusicState>(Object.entries(persisted.music));
 const auditLogsStore = new Map<string, AuditLogEntry[]>(Object.entries(persisted.auditLogs));
 const publicProfiles: Record<string, PublicProfileData> = persisted.publicProfiles;
+const gamesState: GamesStateResponse = persisted.games;
 
 function saveStateToDisk() {
   try {
@@ -720,6 +1106,7 @@ function saveStateToDisk() {
       music: Object.fromEntries(musicStore.entries()),
       auditLogs: Object.fromEntries(auditLogsStore.entries()),
       publicProfiles,
+      games: gamesState,
     };
     const tmpFile = `${STATE_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
@@ -894,7 +1281,7 @@ function validateAndNormalizePatch(
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '256kb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, runtime: 'node' });
@@ -1399,6 +1786,130 @@ async function startServer() {
     res.json({ profiles: list });
   });
 
+  app.get('/api/public/info', async (req, res) => {
+    const rawQuery = typeof req.query.query === 'string' ? req.query.query.trim() : '';
+    const cleanedCmd = rawQuery.replace(/^\/info\s+/i, '').trim();
+    const extractedId = extractSnowflakeInput(cleanedCmd);
+    const needle = cleanedCmd.replace(/^@+/, '').toLowerCase();
+
+    if (!needle) {
+      res.status(400).json({ error: 'Укажи @никнейм, имя или ID участника (например: /info @youki).' });
+      return;
+    }
+
+    const allEntries = Object.values(publicProfiles);
+    const matched = allEntries.filter((p) => {
+      const handleLow = (p.handle ?? '').trim().toLowerCase();
+      const nameLow = p.display_name.trim().toLowerCase();
+      return (
+        p.id === extractedId ||
+        p.id === needle ||
+        handleLow === needle ||
+        nameLow === needle ||
+        handleLow.includes(needle) ||
+        nameLow.includes(needle)
+      );
+    });
+
+    const isDirectSnowflake = isValidSnowflake(extractedId);
+    if (matched.length === 0 && !isDirectSnowflake) {
+      res.status(404).json({ error: `Пользователь «${cleanedCmd}» не найден. Укажи числовой ID или @ник.` });
+      return;
+    }
+
+    const targetId = matched.length > 0 ? matched[0].id : extractedId;
+    const recordsForMember = matched.length > 0 ? allEntries.filter((p) => p.id === targetId) : [];
+    const primary = recordsForMember[0];
+
+    const [sensorData, discordMeta] = await Promise.all([
+      fetchDiscordSensorDossier(targetId),
+      primary ? Promise.resolve(null) : fetchDiscordPublicUserMeta(targetId),
+    ]);
+
+    const localPublicGroups: UserInfoGroupEntry[] = recordsForMember
+      .filter((r) => guildsStore.get(r.guild.id)?.settings.public_profiles_enabled !== false)
+      .map((r) => ({
+        guild_id: r.guild.id,
+        guild_name: r.guild.name,
+        member_id: r.id,
+        source: 'vivian',
+      }));
+
+    const mergedGroups: UserInfoGroupEntry[] = [...sensorData.public_groups];
+    const seenGroupNames = new Set(mergedGroups.map((g) => g.guild_name.toLowerCase()));
+    for (const localGrp of localPublicGroups) {
+      if (!seenGroupNames.has(localGrp.guild_name.toLowerCase())) {
+        seenGroupNames.add(localGrp.guild_name.toLowerCase());
+        mergedGroups.push(localGrp);
+      }
+    }
+
+    const localGroupsCount = recordsForMember.length;
+    const groupsTotal = Math.max(
+      localGroupsCount,
+      mergedGroups.length,
+      sensorData.groups_total ?? 0,
+    );
+    const localMessages = recordsForMember.reduce((sum, r) => sum + (Number(r.messages) || 0), 0);
+    const totalMessages = Math.max(localMessages, sensorData.total_messages ?? 0);
+    const groupMessages = Math.max(localMessages, sensorData.group_messages ?? 0);
+    const nameChanges = Math.max(
+      recordsForMember.reduce((max, r) => Math.max(max, Number(r.name_changes) || 0), 0),
+      sensorData.name_changes ?? 0,
+    );
+    const handleChanges = Math.max(
+      recordsForMember.reduce((max, r) => Math.max(max, Number(r.handle_changes) || 0), 0),
+      sensorData.handle_changes ?? 0,
+    );
+
+    const regDate = primary?.registered_at
+      ? new Date(primary.registered_at)
+      : (() => {
+          try {
+            const ms = Number((BigInt(targetId) >> 22n) + 1420070400000n);
+            return new Date(ms);
+          } catch {
+            return new Date('2023-11-10T12:00:00Z');
+          }
+        })();
+
+    const RU_MONTHS = [
+      'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
+      'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь',
+    ];
+    const safeDate = Number.isNaN(regDate.getTime()) ? new Date('2023-11-10T12:00:00Z') : regDate;
+    const registeredLabel = `Приблизительно ${RU_MONTHS[safeDate.getUTCMonth()]} ${safeDate.getUTCFullYear()}`;
+
+    const bioCandidate =
+      recordsForMember
+        .map((r) => r.status_text?.trim() || r.mood?.trim() || '')
+        .find(Boolean) ??
+      sensorData.bio ??
+      null;
+
+    const dossier: UserInfoDossier = {
+      id: targetId,
+      name: primary?.display_name ?? sensorData.name ?? discordMeta?.name ?? `Discord User ${targetId.slice(-4)}`,
+      handle: primary?.handle ?? sensorData.handle ?? discordMeta?.handle ?? null,
+      avatar_url: primary?.avatar_url ?? discordMeta?.avatar_url ?? null,
+      bio: bioCandidate,
+      registered_label: registeredLabel,
+      groups_total: groupsTotal,
+      total_messages: totalMessages,
+      group_messages: groupMessages,
+      name_changes: nameChanges,
+      handle_changes: handleChanges,
+      public_groups: mergedGroups,
+      primary_public_guild_id: localPublicGroups[0]?.guild_id ?? null,
+      sensor_url: sensorData.sensor_url,
+      sensor_status: sensorData.sensor_status,
+      sensor_status_text: sensorData.sensor_status_text,
+      sensor_checked_at: sensorData.sensor_checked_at,
+    };
+
+    res.json(dossier);
+  });
+
   app.get('/api/public/guilds/:guildId/members/:memberId', (req, res) => {
     const { guildId, memberId } = req.params;
     const guild = guildsStore.get(guildId);
@@ -1509,6 +2020,17 @@ async function startServer() {
       res.status(404).json({ error: 'Profile not found.' });
       return;
     }
+    if (typeof req.body?.handle === 'string') {
+      const cleaned = req.body.handle.trim().replace(/^@+/, '');
+      if (cleaned.length > 32) {
+        res.status(400).json({ error: 'Handle must be 32 characters or fewer.' });
+        return;
+      }
+      if ((profile.handle ?? null) !== (cleaned || null)) {
+        profile.handle_changes = (profile.handle_changes ?? 0) + 1;
+      }
+      profile.handle = cleaned || null;
+    }
     if (typeof req.body?.mood === 'string') {
       const mood = req.body.mood.trim();
       if (mood.length > 60) {
@@ -1525,8 +2047,102 @@ async function startServer() {
       }
       profile.status_text = statusText || null;
     }
+    if (req.body?.pinned_track !== undefined) {
+      if (req.body.pinned_track === null) {
+        profile.pinned_track = null;
+      } else if (typeof req.body.pinned_track === 'object') {
+        const artist = String(req.body.pinned_track.artist ?? '').trim().slice(0, 60);
+        const title = String(req.body.pinned_track.title ?? '').trim().slice(0, 80);
+        profile.pinned_track = artist || title ? { artist: artist || 'Track', title: title || 'Untitled' } : null;
+      }
+    }
+    if (typeof req.body?.avatar_url === 'string') {
+      const safeAvatar = sanitizeAvatarUrl(req.body.avatar_url);
+      if (!safeAvatar) {
+        res.status(400).json({
+          error: 'Avatar must be a preset, Discord/Tenor/Giphy HTTPS image/video, or PNG/JPG/GIF/MP4/WebM upload under 2 MB.',
+        });
+        return;
+      }
+      profile.avatar_url = safeAvatar;
+    }
     saveStateToDisk();
     res.json(profile);
+  });
+
+  app.get('/api/games/state', (_req, res) => {
+    res.json(gamesState);
+  });
+
+  app.post('/api/games/result', (req, res) => {
+    const session = requireAuthAndCsrf(req, res);
+    if (!session) return;
+    const game = req.body?.game as GameKind | undefined;
+    const outcome = req.body?.outcome as 'win' | 'loss' | 'draw' | undefined;
+    if (!game || !Object.hasOwn(gamesState.records, game)) {
+      res.status(400).json({ error: 'Invalid game kind.' });
+      return;
+    }
+    const rec = gamesState.records[game];
+    if (outcome === 'win') rec.wins += 1;
+    else if (outcome === 'loss') rec.losses += 1;
+    else if (outcome === 'draw') rec.draws += 1;
+    else {
+      res.status(400).json({ error: 'Invalid outcome.' });
+      return;
+    }
+    saveStateToDisk();
+    res.json(gamesState);
+  });
+
+  app.post('/api/games/media', (req, res) => {
+    const session = requireAuthAndCsrf(req, res);
+    if (!session) return;
+    const game = req.body?.game_kind as GameKind | undefined;
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 64) : '';
+    const presetId = typeof req.body?.preset_id === 'string' ? req.body.preset_id.trim().slice(0, 40) : '';
+    if (!game || !Object.hasOwn(gamesState.records, game)) {
+      res.status(400).json({ error: 'Invalid game kind.' });
+      return;
+    }
+    if (!title) {
+      res.status(400).json({ error: 'Provide a short title for the clip or reaction.' });
+      return;
+    }
+
+    let entry: GameMediaReaction;
+    if (presetId) {
+      entry = {
+        id: crypto.randomUUID(),
+        title,
+        kind: 'preset',
+        preset_id: presetId,
+        author_name: session.user.display_name,
+        game_kind: game,
+        created_at: new Date().toISOString(),
+      };
+    } else {
+      const safeMedia = sanitizeMediaUrl(req.body?.url);
+      if (!safeMedia) {
+        res.status(400).json({
+          error: 'Provide a GIF/MP4/WebM file under 2.5 MB or a Tenor/Giphy/Discord CDN link.',
+        });
+        return;
+      }
+      entry = {
+        id: crypto.randomUUID(),
+        title,
+        kind: safeMedia.kind,
+        url: safeMedia.url,
+        author_name: session.user.display_name,
+        game_kind: game,
+        created_at: new Date().toISOString(),
+      };
+    }
+    gamesState.media_feed.unshift(entry);
+    gamesState.media_feed = gamesState.media_feed.slice(0, 16);
+    saveStateToDisk();
+    res.json(gamesState);
   });
 
   if (!IS_PROD) {

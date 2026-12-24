@@ -1,7 +1,7 @@
 import React from 'react';
 import { LogIn, LogOut } from 'lucide-react';
 
-export type AppView = 'dashboard' | 'music' | 'profiles';
+export type AppView = 'dashboard' | 'music' | 'profiles' | 'games';
 
 interface TopBarProps {
   activeView: AppView;
@@ -20,6 +20,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSignIn,
   authBusy,
 }) => {
+  const navItems: Array<{ id: AppView; label: string; href: string }> = [
+    { id: 'dashboard', label: 'Dashboard', href: '#dashboard' },
+    { id: 'music', label: 'Music', href: '#music' },
+    { id: 'profiles', label: 'Profiles', href: '#profiles' },
+    { id: 'games', label: 'Games', href: '#games' },
+  ];
+
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--line)] bg-[#0e0d0c]/90 backdrop-blur-md">
       <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-2 px-4 sm:gap-8 sm:px-7">
@@ -34,52 +41,25 @@ export const TopBar: React.FC<TopBarProps> = ({
           vivian<span className="text-[var(--accent)]">.</span>
         </a>
 
-        <nav aria-label="Primary navigation" className="flex items-center gap-3.5 sm:gap-8">
-          <a
-            href="#dashboard"
-            onClick={(e) => {
-              e.preventDefault();
-              onNavigate('dashboard');
-            }}
-            aria-current={activeView === 'dashboard' ? 'page' : undefined}
-            className={`whitespace-nowrap shrink-0 border-b-2 py-1 text-xs font-medium transition-colors sm:text-sm ${
-              activeView === 'dashboard'
-                ? 'border-[var(--accent)] text-[var(--ink)]'
-                : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
-            }`}
-          >
-            Dashboard
-          </a>
-          <a
-            href="#music"
-            onClick={(e) => {
-              e.preventDefault();
-              onNavigate('music');
-            }}
-            aria-current={activeView === 'music' ? 'page' : undefined}
-            className={`whitespace-nowrap shrink-0 border-b-2 py-1 text-xs font-medium transition-colors sm:text-sm ${
-              activeView === 'music'
-                ? 'border-[var(--accent)] text-[var(--ink)]'
-                : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
-            }`}
-          >
-            Music
-          </a>
-          <a
-            href="#profiles"
-            onClick={(e) => {
-              e.preventDefault();
-              onNavigate('profiles');
-            }}
-            aria-current={activeView === 'profiles' ? 'page' : undefined}
-            className={`whitespace-nowrap shrink-0 border-b-2 py-1 text-xs font-medium transition-colors sm:text-sm ${
-              activeView === 'profiles'
-                ? 'border-[var(--accent)] text-[var(--ink)]'
-                : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
-            }`}
-          >
-            Profiles
-          </a>
+        <nav aria-label="Primary navigation" className="flex items-center gap-3 sm:gap-8">
+          {navItems.map((item) => (
+            <a
+              key={item.id}
+              href={item.href}
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate(item.id);
+              }}
+              aria-current={activeView === item.id ? 'page' : undefined}
+              className={`whitespace-nowrap shrink-0 border-b-2 py-1 text-xs font-medium transition-colors sm:text-sm ${
+                activeView === item.id
+                  ? 'border-[var(--accent)] text-[var(--ink)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              }`}
+            >
+              {item.label}
+            </a>
+          ))}
         </nav>
 
         <div className="flex shrink-0 items-center">

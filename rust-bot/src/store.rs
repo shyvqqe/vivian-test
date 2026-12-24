@@ -626,6 +626,8 @@ impl BotState {
 
             if is_new {
                 guild.stats.tracked_members += 1;
+            } else if member.display_name != display_name {
+                member.name_changes = member.name_changes.saturating_add(1);
             }
 
             member.display_name = display_name.to_string();
