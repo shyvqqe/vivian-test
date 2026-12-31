@@ -99,6 +99,7 @@ export default function App() {
     if (view !== 'profiles') {
       url.searchParams.delete('guild');
       url.searchParams.delete('member');
+      url.searchParams.delete('q');
       document.title =
         view === 'music'
           ? 'Vivian — Music Queue'
@@ -155,6 +156,10 @@ export default function App() {
   };
 
   const handleOpenPublicProfile = (guildId: string, memberId?: string) => {
+    const url = new URL(window.location.href);
+    url.pathname = '/';
+    url.searchParams.delete('q');
+    window.history.replaceState(null, '', url.toString());
     setProfileTarget({
       guildId,
       memberId: memberId || '90128471928371001',

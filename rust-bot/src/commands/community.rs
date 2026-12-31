@@ -808,20 +808,33 @@ pub async fn set_profile(
             });
         member.public_profile = public;
         if let Some(h) = handle {
-            let normalized_handle = h.trim().trim_start_matches('@').to_string();
-            if member.handle.as_deref() != Some(normalized_handle.as_str()) {
+            let normalized_handle: String = h
+                .trim()
+                .trim_start_matches('@')
+                .chars()
+                .take(32)
+                .collect();
+            let next_opt = if normalized_handle.is_empty() {
+                None
+            } else {
+                Some(normalized_handle)
+            };
+            if member.handle != next_opt {
                 member.handle_changes = member.handle_changes.saturating_add(1);
             }
-            member.handle = Some(normalized_handle);
+            member.handle = next_opt;
         }
         if let Some(m) = mood {
-            member.mood = Some(m);
+            let trimmed: String = m.trim().chars().take(60).collect();
+            member.mood = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
         if let Some(s) = status {
-            member.status_text = Some(s);
+            let trimmed: String = s.trim().chars().take(200).collect();
+            member.status_text = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
         if let Some(t) = track {
-            member.pinned_track = Some(t);
+            let trimmed: String = t.trim().chars().take(120).collect();
+            member.pinned_track = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
     }
     let _ = state.persist().await;
@@ -841,6 +854,11 @@ pub async fn wall_post(
     #[description = "Target member"] target: User,
     #[description = "Message"] text: String,
 ) -> Result<(), Error> {
+    let clean_text: String = text.trim().chars().take(500).collect();
+    if clean_text.is_empty() {
+        ctx.say("Wall message cannot be empty.").await?;
+        return Ok(());
+    }
     let guild_id = ctx.guild_id().unwrap().to_string();
     let state = &ctx.data().state;
     {
@@ -865,7 +883,7 @@ pub async fn wall_post(
                     id: ctx.author().id.to_string(),
                     display_name: ctx.author().name.clone(),
                 },
-                text,
+                text: clean_text,
                 likes: 0,
                 liked_by: Vec::new(),
                 created_at: Utc::now(),

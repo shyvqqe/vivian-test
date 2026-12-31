@@ -247,3 +247,61 @@ test('buildDiscordSensorUrl enforces strict numeric snowflake IDs on discord-sen
   assert.equal(buildDiscordSensorUrl('https://evil.example/8852533129?x=1#y'), null);
   assert.equal(buildDiscordSensorUrl('012345'), null);
 });
+
+test('Chess engine detects insufficient material and 50-move rule draws', () => {
+  const emptyBoard = () =>
+    Array.from({ length: 8 }, () => Array<ReturnType<typeof createInitialChessState>['board'][0][0]>(8).fill(null));
+
+  // King + Bishop vs King (after capturing enemy pawn) -> insufficient material draw
+  const insuff = createInitialChessState();
+  insuff.board = emptyBoard();
+  insuff.board[7][4] = { color: 'w', type: 'k' };
+  insuff.board[5][4] = { color: 'w', type: 'b' };
+  insuff.board[4][3] = { color: 'b', type: 'p' };
+  insuff.board[0][4] = { color: 'b', type: 'k' };
+  insuff.castling = { wK: false, wQ: false, bK: false, bQ: false };
+  const capMove = getLegalChessMoves(insuff).find((m) => m.toRow === 4 && m.toCol === 3);
+  assert.ok(capMove);
+  const afterInsuff = applyChessMove(insuff, capMove);
+  assert.equal(afterInsuff.status, 'stalemate');
+  assert.equal(afterInsuff.winner, 'draw');
+
+  // 50-move clock reaching 100 on quiet move -> draw
+  const fifty = createInitialChessState();
+  fifty.board = emptyBoard();
+  fifty.board[7][4] = { color: 'w', type: 'k' };
+  fifty.board[7][0] = { color: 'w', type: 'r' };
+  fifty.board[0][4] = { color: 'b', type: 'k' };
+  fifty.castling = { wK: false, wQ: false, bK: false, bQ: false };
+  fifty.halfmoveClock = 99;
+  const quietMove = getLegalChessMoves(fifty).find(
+    (m) => m.fromRow === 7 && m.fromCol === 0 && m.toRow === 6 && m.toCol === 0,
+  );
+  assert.ok(quietMove);
+  const afterFifty = applyChessMove(fifty, quietMove);
+  assert.equal(afterFifty.halfmoveClock, 100);
+  assert.equal(afterFifty.status, 'stalemate');
+  assert.equal(afterFifty.winner, 'draw');
+});
+
+test('Chess AI evaluates capture replies even when opponent has many legal moves', () => {
+  const state = createInitialChessState();
+  state.board = Array.from({ length: 8 }, () => Array(8).fill(null));
+  state.castling = { wK: false, wQ: false, bK: false, bQ: false };
+  state.turn = 'b';
+  // White has Queen + Rook + Bishops giving >30 legal moves; Black queen is under threat and can capture free pawn or retreat
+  state.board[7][4] = { color: 'w', type: 'k' };
+  state.board[7][0] = { color: 'w', type: 'r' };
+  state.board[7][7] = { color: 'w', type: 'r' };
+  state.board[6][3] = { color: 'w', type: 'q' };
+  state.board[5][2] = { color: 'w', type: 'b' };
+  state.board[0][4] = { color: 'b', type: 'k' };
+  state.board[3][4] = { color: 'b', type: 'q' }; // attacked by bishop on c3? (row 5 col 2 -> diag (4,3),(3,4))!
+
+  const best = chooseBestChessMove(state);
+  assert.ok(best);
+  // Black must either capture the attacking bishop on c3 or move its queen away from (3,4)
+  assert.equal(best.fromRow, 3);
+  assert.equal(best.fromCol, 4);
+});
+

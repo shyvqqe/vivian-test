@@ -101,6 +101,17 @@ function isHttpsRequest(req: express.Request): boolean {
   );
 }
 
+function resolveSafeRedirectUri(req: express.Request): string {
+  const configured = process.env.DISCORD_REDIRECT_URI?.trim();
+  if (configured) return configured;
+  const rawHost = (req.get('host') || '').split(',')[0].trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost)
+    ? rawHost
+    : `localhost:${PORT}`;
+  const proto = isHttpsRequest(req) ? 'https' : 'http';
+  return `${proto}://${safeHost}/auth/callback`;
+}
+
 function formatCookie(req: express.Request, name: string, value: string, maxAgeSeconds?: number): string {
   const parts = [`${name}=${encodeURIComponent(value)}`, 'Path=/', 'HttpOnly'];
   if (isHttpsRequest(req)) {
@@ -1099,6 +1110,7 @@ const publicProfiles: Record<string, PublicProfileData> = persisted.publicProfil
 const gamesState: GamesStateResponse = persisted.games;
 
 function saveStateToDisk() {
+  const tmpFile = `${STATE_FILE}.${crypto.randomUUID()}.tmp`;
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const payload: PersistedWebState = {
@@ -1108,10 +1120,14 @@ function saveStateToDisk() {
       publicProfiles,
       games: gamesState,
     };
-    const tmpFile = `${STATE_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
     fs.renameSync(tmpFile, STATE_FILE);
   } catch (err) {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // Ignore temp cleanup failure.
+    }
     console.warn('Unable to persist web state to disk; continuing in memory:', err);
   }
 }
@@ -1281,7 +1297,21 @@ function validateAndNormalizePatch(
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '4mb' }));
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    next(err);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, runtime: 'node' });
@@ -1304,9 +1334,7 @@ async function startServer() {
     const clientId = process.env.DISCORD_CLIENT_ID?.trim() ?? '';
     const clientSecret = process.env.DISCORD_CLIENT_SECRET?.trim() ?? '';
     if (clientId && clientSecret) {
-      const host = req.get('host') || `localhost:${PORT}`;
-      const redirectUri =
-        process.env.DISCORD_REDIRECT_URI?.trim() || `${req.protocol}://${host}/auth/callback`;
+      const redirectUri = resolveSafeRedirectUri(req);
       const nonce = crypto.randomBytes(16).toString('hex');
       const exp = Date.now() + OAUTH_STATE_TTL_MS;
       const payload = `${nonce}.${exp}`;
@@ -1381,9 +1409,7 @@ async function startServer() {
     }
 
     try {
-      const host = req.get('host') || `localhost:${PORT}`;
-      const redirectUri =
-        process.env.DISCORD_REDIRECT_URI?.trim() || `${req.protocol}://${host}/auth/callback`;
+      const redirectUri = resolveSafeRedirectUri(req);
       const tokenRes = await fetch('https://discord.com/api/v10/oauth2/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1396,11 +1422,13 @@ async function startServer() {
         }),
       });
       if (!tokenRes.ok) {
+        res.setHeader('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
         res.redirect('/?error=oauth_exchange_failed');
         return;
       }
       const tokens = (await tokenRes.json()) as { access_token?: string };
       if (!tokens.access_token) {
+        res.setHeader('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
         res.redirect('/?error=oauth_token_decode');
         return;
       }
@@ -1413,6 +1441,7 @@ async function startServer() {
         }),
       ]);
       if (!meRes.ok) {
+        res.setHeader('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
         res.redirect('/?error=discord_user_fetch');
         return;
       }
@@ -1445,6 +1474,7 @@ async function startServer() {
       res.append('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
       res.redirect('/');
     } catch {
+      res.setHeader('Set-Cookie', formatCookie(req, 'vivian_oauth', '', 0));
       res.redirect('/?error=oauth_exchange_failed');
     }
   });
@@ -1688,18 +1718,29 @@ async function startServer() {
 
         let normalizedSourceUrl = `ytsearch1:${rawQuery}`;
         let cleanTitle = rawQuery;
-        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawQuery)) {
-          const safeUrl = validateSafeExternalHttpUrl(rawQuery);
-          if (!safeUrl) {
+        const schemeMatch = rawQuery.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+        if (schemeMatch) {
+          const scheme = schemeMatch[1].toLowerCase();
+          if (scheme === 'http' || scheme === 'https') {
+            const safeUrl = validateSafeExternalHttpUrl(rawQuery);
+            if (!safeUrl) {
+              res.status(400).json({
+                error: 'URL must be a public http:// or https:// media link.',
+              });
+              return;
+            }
+            normalizedSourceUrl = safeUrl.href;
+            cleanTitle =
+              safeUrl.pathname.split('/').filter(Boolean).pop()?.slice(0, 48) ||
+              `${detectMusicPlatform(safeUrl.href)} Track`;
+          } else if (scheme === 'spotify' || scheme === 'vk' || scheme === 'vkm' || scheme === 'vkmsearch') {
+            normalizedSourceUrl = rawQuery;
+          } else {
             res.status(400).json({
-              error: 'URL must be a public http:// or https:// media link.',
+              error: 'Unsupported URL scheme. Use a public http(s) media link or search query.',
             });
             return;
           }
-          normalizedSourceUrl = safeUrl.href;
-          cleanTitle =
-            safeUrl.pathname.split('/').filter(Boolean).pop()?.slice(0, 48) ||
-            `${detectMusicPlatform(safeUrl.href)} Track`;
         }
 
         const platform = detectMusicPlatform(normalizedSourceUrl);
@@ -1758,11 +1799,9 @@ async function startServer() {
     for (const m of musicStore.values()) {
       if (m.current && m.is_playing && !m.is_paused) activeMusicSessions += 1;
     }
-    const host = req.get('host') || `localhost:${PORT}`;
-    const proto = req.protocol || 'http';
     res.json({
       oauth_configured: Boolean(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET),
-      redirect_uri: process.env.DISCORD_REDIRECT_URI || `${proto}://${host}/auth/callback`,
+      redirect_uri: resolveSafeRedirectUri(req),
       guilds_count: guildsStore.size,
       tracked_members: trackedMembers,
       total_messages: totalMessages,
@@ -1798,27 +1837,29 @@ async function startServer() {
     }
 
     const allEntries = Object.values(publicProfiles);
-    const matched = allEntries.filter((p) => {
-      const handleLow = (p.handle ?? '').trim().toLowerCase();
-      const nameLow = p.display_name.trim().toLowerCase();
-      return (
-        p.id === extractedId ||
-        p.id === needle ||
-        handleLow === needle ||
-        nameLow === needle ||
-        handleLow.includes(needle) ||
-        nameLow.includes(needle)
-      );
-    });
+    const scoredMatches = allEntries
+      .map((p) => {
+        const handleLow = (p.handle ?? '').trim().toLowerCase();
+        const nameLow = p.display_name.trim().toLowerCase();
+        let rank = 0;
+        if (p.id === extractedId || p.id === needle) rank = 5;
+        else if (handleLow === needle) rank = 4;
+        else if (nameLow === needle) rank = 3;
+        else if (handleLow.startsWith(needle) || nameLow.startsWith(needle)) rank = 2;
+        else if (handleLow.includes(needle) || nameLow.includes(needle)) rank = 1;
+        return { p, rank };
+      })
+      .filter((entry) => entry.rank > 0)
+      .sort((a, b) => b.rank - a.rank);
 
     const isDirectSnowflake = isValidSnowflake(extractedId);
-    if (matched.length === 0 && !isDirectSnowflake) {
+    if (scoredMatches.length === 0 && !isDirectSnowflake) {
       res.status(404).json({ error: `Пользователь «${cleanedCmd}» не найден. Укажи числовой ID или @ник.` });
       return;
     }
 
-    const targetId = matched.length > 0 ? matched[0].id : extractedId;
-    const recordsForMember = matched.length > 0 ? allEntries.filter((p) => p.id === targetId) : [];
+    const targetId = scoredMatches.length > 0 ? scoredMatches[0].p.id : extractedId;
+    const recordsForMember = scoredMatches.length > 0 ? allEntries.filter((p) => p.id === targetId) : [];
     const primary = recordsForMember[0];
 
     const [sensorData, discordMeta] = await Promise.all([
@@ -1912,6 +1953,10 @@ async function startServer() {
 
   app.get('/api/public/guilds/:guildId/members/:memberId', (req, res) => {
     const { guildId, memberId } = req.params;
+    if (!isValidSnowflake(guildId) || !isValidSnowflake(memberId)) {
+      res.status(400).json({ error: 'Invalid Discord server or member ID.' });
+      return;
+    }
     const guild = guildsStore.get(guildId);
     if (!guild) {
       res.status(404).json({ error: 'Server not found.' });
@@ -1937,6 +1982,10 @@ async function startServer() {
     const session = requireAuthAndCsrf(req, res);
     if (!session) return;
     const { guildId, memberId } = req.params;
+    if (!isValidSnowflake(guildId) || !isValidSnowflake(memberId)) {
+      res.status(400).json({ error: 'Invalid Discord server or member ID.' });
+      return;
+    }
     const guild = guildsStore.get(guildId);
     if (!guild || guild.settings.public_profiles_enabled === false) {
       res.status(403).json({ error: 'Public profiles are disabled on this server.' });
@@ -1974,6 +2023,10 @@ async function startServer() {
     const session = requireAuthAndCsrf(req, res);
     if (!session) return;
     const { guildId, memberId, postId } = req.params;
+    if (!isValidSnowflake(guildId) || !isValidSnowflake(memberId)) {
+      res.status(400).json({ error: 'Invalid Discord server or member ID.' });
+      return;
+    }
     const guild = guildsStore.get(guildId);
     if (!guild || guild.settings.public_profiles_enabled === false) {
       res.status(403).json({ error: 'Public profiles are disabled on this server.' });
@@ -2006,6 +2059,10 @@ async function startServer() {
     const session = requireAuthAndCsrf(req, res);
     if (!session) return;
     const { guildId, memberId } = req.params;
+    if (!isValidSnowflake(guildId) || !isValidSnowflake(memberId)) {
+      res.status(400).json({ error: 'Invalid Discord server or member ID.' });
+      return;
+    }
     if (session.user.id !== memberId) {
       res.status(403).json({ error: 'You can only edit your own profile.' });
       return;
@@ -2050,7 +2107,7 @@ async function startServer() {
     if (req.body?.pinned_track !== undefined) {
       if (req.body.pinned_track === null) {
         profile.pinned_track = null;
-      } else if (typeof req.body.pinned_track === 'object') {
+      } else if (typeof req.body.pinned_track === 'object' && !Array.isArray(req.body.pinned_track)) {
         const artist = String(req.body.pinned_track.artist ?? '').trim().slice(0, 60);
         const title = String(req.body.pinned_track.title ?? '').trim().slice(0, 80);
         profile.pinned_track = artist || title ? { artist: artist || 'Track', title: title || 'Untitled' } : null;

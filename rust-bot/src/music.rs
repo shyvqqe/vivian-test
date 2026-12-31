@@ -644,10 +644,10 @@ fn format_platform_name(raw: Option<&str>, fallback: &str) -> String {
 }
 
 fn extract_html_meta_content(html: &str, needle: &str) -> Option<String> {
-    let lower = html.to_lowercase();
-    let idx = lower.find(&needle.to_lowercase())?;
+    let lower = html.to_ascii_lowercase();
+    let idx = lower.find(&needle.to_ascii_lowercase())?;
     let slice = &html[idx..];
-    let content_key = slice.to_lowercase().find("content=")?;
+    let content_key = slice.to_ascii_lowercase().find("content=")?;
     let after = &slice[content_key + 8..];
     let quote = after.chars().next()?;
     if quote != '"' && quote != '\'' {
@@ -748,7 +748,7 @@ async fn extract_vk_fallback_query(http: &reqwest::Client, vk_url: &str) -> Opti
             return Some(og_title);
         }
     }
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let start = lower.find("<title>")? + 7;
     let end = lower[start..].find("</title>")?;
     let title = html[start..start + end]

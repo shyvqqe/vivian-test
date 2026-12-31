@@ -231,13 +231,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     return () => window.clearInterval(id);
   }, [sampleCurrentAvatarTheme]);
 
-  // Re-sample immediately when avatar changes
+  // Re-sample immediately when avatar changes (without duplicating the 1.1s interval)
+  const driftTickRef = useRef<number>(driftTick);
+  driftTickRef.current = driftTick;
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      sampleCurrentAvatarTheme(driftTick);
+      sampleCurrentAvatarTheme(driftTickRef.current);
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [activeAvatarSrc, avatarFailed, driftTick, sampleCurrentAvatarTheme]);
+  }, [activeAvatarSrc, avatarFailed, sampleCurrentAvatarTheme]);
 
   const loadProfile = useCallback(async (rawGuild: string, rawMember: string) => {
     const reqSeq = ++pendingSeqRef.current;
@@ -317,9 +319,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     void loadProfile(targetGuild, targetMember);
   }, [initialGuildId, initialMemberId, loadProfile]);
 
+  const infoReqSeqRef = useRef<number>(0);
+
   const runInfoLookup = useCallback(async (rawQuery: string) => {
     const q = rawQuery.trim();
     if (!q) return;
+    const reqSeq = ++infoReqSeqRef.current;
     setInfoInput(q);
     setInfoLoading(true);
     setInfoError(null);
@@ -329,12 +334,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         `/api/public/info?query=${encodeURIComponent(q)}`,
         { credentials: 'omit' },
       );
+      if (reqSeq !== infoReqSeqRef.current) return;
       setInfoDossier(data);
     } catch (err) {
+      if (reqSeq !== infoReqSeqRef.current) return;
       setInfoDossier(null);
       setInfoError(err instanceof Error ? err.message : 'Не удалось получить информацию.');
     } finally {
-      setInfoLoading(false);
+      if (reqSeq === infoReqSeqRef.current) setInfoLoading(false);
     }
   }, []);
 

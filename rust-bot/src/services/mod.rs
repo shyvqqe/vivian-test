@@ -80,9 +80,7 @@ pub async fn ask_vivian_ai(
         "parts": [{ "text": trimmed }]
     }));
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    );
+    let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
     let body = json!({
         "systemInstruction": {
             "parts": [{ "text": system_text }]
@@ -90,7 +88,13 @@ pub async fn ask_vivian_ai(
         "contents": contents
     });
 
-    let resp = state.http_client.post(url).json(&body).send().await?;
+    let resp = state
+        .http_client
+        .post(url)
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await?;
     if !resp.status().is_success() {
         return Err(anyhow!("AI service status {}", resp.status()));
     }
@@ -243,10 +247,11 @@ pub async fn generate_vivian_image(
 
     for model in models {
         let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
         let resp = http
             .post(url)
+            .header("x-goog-api-key", api_key)
             .json(&body)
             .timeout(std::time::Duration::from_secs(60))
             .send()

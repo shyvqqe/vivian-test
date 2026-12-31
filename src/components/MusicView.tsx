@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Disc3,
@@ -32,21 +32,25 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
   const [loading, setLoading] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const fetchSeqRef = useRef<number>(0);
 
   const fetchMusicState = useCallback(async (guildId: string) => {
     if (!guildId) return;
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const data = await apiRequest<MusicState>(
         `/api/guilds/${encodeURIComponent(guildId)}/music`,
       );
+      if (seq !== fetchSeqRef.current) return;
       setMusic(data);
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to load music queue.');
       setMusic(null);
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -75,8 +79,8 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
     };
   }, [authenticated, fetchMusicState]);
 
-  const sendMusicAction = async (payload: Record<string, unknown>) => {
-    if (!selectedGuildId || !csrf) return;
+  const sendMusicAction = async (payload: Record<string, unknown>): Promise<boolean> => {
+    if (!selectedGuildId || !csrf) return false;
     setBusy(true);
     setError(null);
     try {
@@ -92,8 +96,10 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
         },
       );
       setMusic(next);
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Playback command failed.');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -105,8 +111,10 @@ export const MusicView: React.FC<MusicViewProps> = ({ authenticated, csrf, onSig
       setError('Enter a song name or a YouTube, Spotify, SoundCloud, or Yandex Music URL.');
       return;
     }
-    await sendMusicAction({ action: 'enqueue', query: trackInput.trim() });
-    setTrackInput('');
+    const ok = await sendMusicAction({ action: 'enqueue', query: trackInput.trim() });
+    if (ok) {
+      setTrackInput('');
+    }
   };
 
   const nextLoopMode = (mode: LoopMode): LoopMode => {

@@ -177,7 +177,7 @@ async fn credit_winnings(state: &BotState, guild_id: &str, user_id: &str, amount
         let guild = guard.guilds.entry(guild_id.to_string()).or_default();
         let member = guild.members.entry(user_id.to_string()).or_default();
         if amount > 0 {
-            member.balance += amount;
+            member.balance = member.balance.saturating_add(amount);
         }
         member.balance
     };
@@ -641,16 +641,20 @@ pub async fn blackjack(
     }
 
     if !resolved {
-        while blackjack_score(&dealer) < 17 {
-            if let Some(c) = deck.pop() {
-                dealer.push(c);
-            } else {
-                break;
+        let p_score = blackjack_score(&player);
+        if p_score <= 21 {
+            while blackjack_score(&dealer) < 17 {
+                if let Some(c) = deck.pop() {
+                    dealer.push(c);
+                } else {
+                    break;
+                }
             }
         }
-        let p_score = blackjack_score(&player);
         let d_score = blackjack_score(&dealer);
-        let (payout, msg, color) = if d_score > 21 || p_score > d_score {
+        let (payout, msg, color) = if p_score > 21 {
+            (0, format!("Таймаут: перебор ({p_score}). Проигрыш **-{active_bet} {currency}**."), EMBED_LOSS)
+        } else if d_score > 21 || p_score > d_score {
             (active_bet * 2, format!("Таймаут (авто-Stand): Победа **+{} {currency}**.", active_bet * 2), EMBED_WIN)
         } else if p_score == d_score {
             (active_bet, format!("Таймаут (авто-Stand): Ничья, возврат **{active_bet} {currency}**."), EMBED_CASINO)

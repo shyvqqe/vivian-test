@@ -464,6 +464,20 @@ export function applyChessMove(state: ChessState, move: ChessMove): ChessState {
     },
   };
 
+  const hasInsufficientMaterial = (() => {
+    const minor: ChessPiece[] = [];
+    for (let r = 0; r < 8; r += 1) {
+      for (let c = 0; c < 8; c += 1) {
+        const p = tentative.board[r][c];
+        if (!p || p.type === 'k') continue;
+        if (p.type === 'p' || p.type === 'r' || p.type === 'q') return false;
+        minor.push(p);
+        if (minor.length > 1) return false;
+      }
+    }
+    return true;
+  })();
+
   const replies = getLegalChessMoves(tentative);
   let status: ChessState['status'] = 'playing';
   let winner: ChessState['winner'] = null;
@@ -478,6 +492,10 @@ export function applyChessMove(state: ChessState, move: ChessMove): ChessState {
       status = 'stalemate';
       winner = 'draw';
     }
+  } else if (tentative.halfmoveClock >= 100 || hasInsufficientMaterial) {
+    status = 'stalemate';
+    winner = 'draw';
+    if (inCheck) finalNote += '+';
   } else if (inCheck) {
     finalNote += '+';
   }
@@ -524,7 +542,9 @@ export function chooseBestChessMove(state: ChessState): ChessMove | null {
     } else if (after.status === 'stalemate') {
       score = 0;
     } else {
-      const responses = getLegalChessMoves(after);
+      const responses = getLegalChessMoves(after).sort(
+        (a, b) => (b.captured ? 1 : 0) - (a.captured ? 1 : 0),
+      );
       if (responses.length === 0) {
         score = evaluateChessBoard(after);
       } else {
@@ -535,6 +555,8 @@ export function chooseBestChessMove(state: ChessState): ChessMove | null {
           let val = evaluateChessBoard(afterReply);
           if (afterReply.status === 'checkmate') {
             val = isMax ? -99000 : 99000;
+          } else if (afterReply.status === 'stalemate') {
+            val = 0;
           }
           if (isMax ? val < worstReply : val > worstReply) {
             worstReply = val;

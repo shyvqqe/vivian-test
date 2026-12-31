@@ -81,6 +81,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   } | null>(null);
 
   const loadSeqRef = useRef(0);
+  const selectedGuildIdRef = useRef(selectedGuildId);
+  selectedGuildIdRef.current = selectedGuildId;
 
   const patchInfo = useMemo(() => {
     if (!guildData) {
@@ -160,6 +162,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const result = await apiRequest<{ guilds: GuildSummary[] }>('/api/guilds');
       setGuilds(result.guilds);
       if (result.guilds.length === 0) {
+        selectedGuildIdRef.current = '';
         setSelectedGuildId('');
         setGuildData(null);
         setStatus({
@@ -168,10 +171,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         });
         return;
       }
+      const prevSelected = selectedGuildIdRef.current;
       const nextId =
-        selectedGuildId && result.guilds.some((g) => g.id === selectedGuildId)
-          ? selectedGuildId
+        prevSelected && result.guilds.some((g) => g.id === prevSelected)
+          ? prevSelected
           : result.guilds[0].id;
+      selectedGuildIdRef.current = nextId;
       setSelectedGuildId(nextId);
       await loadGuildDetail(nextId);
     } catch (err) {
@@ -187,7 +192,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     } finally {
       setLoadingGuilds(false);
     }
-  }, [loadGuildDetail, onAuthChange, selectedGuildId]);
+  }, [loadGuildDetail, onAuthChange]);
 
   useEffect(() => {
     if (authenticated) {
@@ -216,7 +221,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         .then((res) => setPublicOverview(res))
         .catch(() => {});
     }
-  }, [authenticated]);
+  }, [authenticated, loadGuildList]);
 
   const handleGuildSelectChange = (nextId: string) => {
     if (nextId === selectedGuildId) return;
@@ -224,6 +229,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setPendingAction({ type: 'switch', targetGuildId: nextId });
       return;
     }
+    selectedGuildIdRef.current = nextId;
     setSelectedGuildId(nextId);
     void loadGuildDetail(nextId);
   };
@@ -242,6 +248,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const action = pendingAction;
     setPendingAction(null);
     if (action.type === 'switch' && action.targetGuildId) {
+      selectedGuildIdRef.current = action.targetGuildId;
       setSelectedGuildId(action.targetGuildId);
       void loadGuildDetail(action.targetGuildId);
     } else if (action.type === 'reload' && selectedGuildId) {
@@ -761,6 +768,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                                   className="min-h-11 w-full rounded-lg border border-[var(--line-strong)] bg-[#211c23] px-3 py-2 text-sm text-[var(--ink)]"
                                 >
                                   <option value="">Not configured</option>
+                                  {orphans.length > 0 && currentVal === orphans[0] && (
+                                    <option value={orphans[0]}>Missing ID ({orphans[0]})</option>
+                                  )}
                                   {choices.map((c) => (
                                     <option key={c.id} value={c.id}>
                                       {c.label}

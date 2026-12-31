@@ -187,6 +187,33 @@ fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     None
 }
 
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn format_cookie(headers: &HeaderMap, name: &str, value: &str, max_age_secs: i64) -> String {
+    if is_https_request(headers) {
+        format!(
+            "{name}={value}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age={max_age_secs}"
+        )
+    } else {
+        format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}")
+    }
+}
+
+fn is_valid_snowflake(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 20
+        && !trimmed.starts_with('0')
+        && trimmed.chars().all(|c| c.is_ascii_digit())
+}
+
 async fn api_health() -> impl IntoResponse {
     Json(json!({ "ok": true, "runtime": "rust" }))
 }
@@ -234,7 +261,7 @@ async fn api_session(State(state): State<WebState>, headers: HeaderMap) -> impl 
     .into_response()
 }
 
-async fn auth_login_get(State(state): State<WebState>) -> impl IntoResponse {
+async fn auth_login_get(State(state): State<WebState>, req_headers: HeaderMap) -> impl IntoResponse {
     if state.config.client_id.is_empty() || state.config.client_secret.is_empty() {
         return Redirect::to("/?auth=missing_oauth_config").into_response();
     }
@@ -257,11 +284,22 @@ async fn auth_login_get(State(state): State<WebState>) -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::SET_COOKIE,
-        format!("vivian_oauth={combined_state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600")
+        format_cookie(&req_headers, "vivian_oauth", &combined_state, 600)
             .parse()
             .unwrap(),
     );
     (headers, Redirect::to(&auth_url)).into_response()
+}
+
+fn clear_oauth_redirect(req_headers: &HeaderMap, target: &str) -> Response {
+    let mut clear_headers = HeaderMap::new();
+    clear_headers.insert(
+        header::SET_COOKIE,
+        format_cookie(req_headers, "vivian_oauth", "", 0)
+            .parse()
+            .unwrap(),
+    );
+    (clear_headers, Redirect::to(target)).into_response()
 }
 
 async fn auth_callback(
@@ -270,29 +308,22 @@ async fn auth_callback(
     Query(query): Query<OAuthCallbackQuery>,
 ) -> impl IntoResponse {
     let Some(code) = query.code else {
-        return Redirect::to("/?error=oauth_cancelled").into_response();
+        return clear_oauth_redirect(&headers, "/?error=oauth_cancelled");
     };
     let Some(state_param) = query.state else {
-        return Redirect::to("/?error=invalid_state").into_response();
+        return clear_oauth_redirect(&headers, "/?error=invalid_state");
     };
 
     let Some(cookie_state) = extract_cookie(&headers, "vivian_oauth") else {
-        return Redirect::to("/?error=oauth_csrf_mismatch").into_response();
+        return clear_oauth_redirect(&headers, "/?error=oauth_csrf_mismatch");
     };
     let Some((raw_state, sig)) = state_param.split_once('.') else {
-        return Redirect::to("/?error=oauth_csrf_mismatch").into_response();
+        return clear_oauth_redirect(&headers, "/?error=oauth_csrf_mismatch");
     };
     if !constant_time_eq(cookie_state, &state_param)
         || !verify_signature(&state.config.session_secret, raw_state, sig)
     {
-        let mut clear_headers = HeaderMap::new();
-        clear_headers.insert(
-            header::SET_COOKIE,
-            "vivian_oauth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-                .parse()
-                .unwrap(),
-        );
-        return (clear_headers, Redirect::to("/?error=oauth_csrf_mismatch")).into_response();
+        return clear_oauth_redirect(&headers, "/?error=oauth_csrf_mismatch");
     }
 
     let token_res = state
@@ -310,10 +341,13 @@ async fn auth_callback(
         .await;
 
     let Ok(resp) = token_res else {
-        return Redirect::to("/?error=oauth_exchange_failed").into_response();
+        return clear_oauth_redirect(&headers, "/?error=oauth_exchange_failed");
     };
+    if !resp.status().is_success() {
+        return clear_oauth_redirect(&headers, "/?error=oauth_exchange_failed");
+    }
     let Ok(tokens) = resp.json::<DiscordTokenResponse>().await else {
-        return Redirect::to("/?error=oauth_token_decode").into_response();
+        return clear_oauth_redirect(&headers, "/?error=oauth_token_decode");
     };
 
     let user_res = state
@@ -324,10 +358,13 @@ async fn auth_callback(
         .send()
         .await;
     let Ok(user_resp) = user_res else {
-        return Redirect::to("/?error=discord_user_fetch").into_response();
+        return clear_oauth_redirect(&headers, "/?error=discord_user_fetch");
     };
+    if !user_resp.status().is_success() {
+        return clear_oauth_redirect(&headers, "/?error=discord_user_fetch");
+    }
     let Ok(me) = user_resp.json::<DiscordUserMe>().await else {
-        return Redirect::to("/?error=discord_user_decode").into_response();
+        return clear_oauth_redirect(&headers, "/?error=discord_user_decode");
     };
 
     let session = SessionCookiePayload {
@@ -340,19 +377,19 @@ async fn auth_callback(
     };
 
     let Some(cookie_val) = encode_session_cookie(&state.config.session_secret, &session) else {
-        return Redirect::to("/?error=session_encode").into_response();
+        return clear_oauth_redirect(&headers, "/?error=session_encode");
     };
 
     let mut out_headers = HeaderMap::new();
     out_headers.append(
         header::SET_COOKIE,
-        format!("vivian_sid={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800")
+        format_cookie(&headers, "vivian_sid", &cookie_val, 604_800)
             .parse()
             .unwrap(),
     );
     out_headers.append(
         header::SET_COOKIE,
-        "vivian_oauth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        format_cookie(&headers, "vivian_oauth", "", 0)
             .parse()
             .unwrap(),
     );
@@ -372,7 +409,7 @@ async fn auth_logout(State(state): State<WebState>, headers: HeaderMap) -> impl 
     let mut out_headers = HeaderMap::new();
     out_headers.insert(
         header::SET_COOKIE,
-        "vivian_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        format_cookie(&headers, "vivian_sid", "", 0)
             .parse()
             .unwrap(),
     );
@@ -380,6 +417,9 @@ async fn auth_logout(State(state): State<WebState>, headers: HeaderMap) -> impl 
 }
 
 async fn user_can_manage_guild(state: &WebState, session: &SessionCookiePayload, guild_id: &str) -> bool {
+    if !is_valid_snowflake(guild_id) {
+        return false;
+    }
     let resp = state
         .bot
         .http_client
@@ -390,6 +430,9 @@ async fn user_can_manage_guild(state: &WebState, session: &SessionCookiePayload,
     let Ok(r) = resp else {
         return false;
     };
+    if !r.status().is_success() {
+        return false;
+    }
     let Ok(list) = r.json::<Vec<DiscordPartialGuild>>().await else {
         return false;
     };
@@ -479,6 +522,13 @@ async fn api_get_guild(
         )
             .into_response();
     };
+    if !is_valid_snowflake(&guild_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid Discord server ID." })),
+        )
+            .into_response();
+    }
     if !user_can_manage_guild(&state, &session, &guild_id).await {
         return (
             StatusCode::FORBIDDEN,
@@ -1206,14 +1256,19 @@ async fn api_wall_like(
             )
                 .into_response();
         }
-        if let Some(post) = member.wall.iter_mut().find(|p| p.id == post_id) {
-            if let Some(pos) = post.liked_by.iter().position(|u| u == &session.user_id) {
-                post.liked_by.remove(pos);
-                post.likes = post.likes.saturating_sub(1);
-            } else {
-                post.liked_by.push(session.user_id);
-                post.likes += 1;
-            }
+        let Some(post) = member.wall.iter_mut().find(|p| p.id == post_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Wall post not found." })),
+            )
+                .into_response();
+        };
+        if let Some(pos) = post.liked_by.iter().position(|u| u == &session.user_id) {
+            post.liked_by.remove(pos);
+            post.likes = post.likes.saturating_sub(1);
+        } else {
+            post.liked_by.push(session.user_id);
+            post.likes += 1;
         }
     }
     let _ = state.bot.persist().await;
@@ -1228,6 +1283,13 @@ async fn api_update_own_profile(
     headers: HeaderMap,
     Json(body): Json<ProfileUpdateInput>,
 ) -> impl IntoResponse {
+    if !is_valid_snowflake(&guild_id) || !is_valid_snowflake(&member_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid Discord server or member ID." })),
+        )
+            .into_response();
+    }
     let Some(session) = decode_session_cookie(&state.config.session_secret, &headers) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1249,9 +1311,22 @@ async fn api_update_own_profile(
         )
             .into_response();
     }
-    {
+    let still_public = {
         let mut guard = state.bot.db.write().await;
-        let guild = guard.guilds.entry(guild_id.clone()).or_default();
+        let Some(guild) = guard.guilds.get_mut(&guild_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Server not found." })),
+            )
+                .into_response();
+        };
+        if !guild.settings.public_profiles_enabled {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Public profiles are disabled on this server." })),
+            )
+                .into_response();
+        }
         let member = guild
             .members
             .entry(member_id.clone())
@@ -1296,8 +1371,12 @@ async fn api_update_own_profile(
                 Some(trimmed)
             };
         }
-    }
+        member.public_profile
+    };
     let _ = state.bot.persist().await;
+    if !still_public {
+        return Json(json!({ "ok": true, "public_profile": false })).into_response();
+    }
     api_public_profile(State(state), Path((guild_id, member_id)))
         .await
         .into_response()

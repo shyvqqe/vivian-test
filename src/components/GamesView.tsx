@@ -261,6 +261,10 @@ export const GamesView: React.FC<GamesViewProps> = ({ authenticated = false, csr
   const [clipError, setClipError] = useState<string | null>(null);
 
   const reportedResultRef = useRef<string>('');
+  const mutedRef = useRef<boolean>(muted);
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
 
   useEffect(() => {
     apiRequest<GamesStateResponse>('/api/games/state')
@@ -303,7 +307,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ authenticated = false, csr
   // Trigger outcome sounds & server score sync
   useEffect(() => {
     if (chess.status === 'checkmate') {
-      playGameAudio('win', muted);
+      playGameAudio('win', mutedRef.current);
       recordOutcome('chess', chess.winner === 'w' ? 'win' : 'loss', `chess:${chess.moveHistory.length}`);
       setFeaturedClip({
         id: 'auto-win-chess',
@@ -317,11 +321,11 @@ export const GamesView: React.FC<GamesViewProps> = ({ authenticated = false, csr
     } else if (chess.status === 'stalemate') {
       recordOutcome('chess', 'draw', `chess:${chess.moveHistory.length}`);
     }
-  }, [chess.moveHistory.length, chess.status, chess.winner, muted, recordOutcome]);
+  }, [chess.moveHistory.length, chess.status, chess.winner, recordOutcome]);
 
   useEffect(() => {
     if (checkers.status === 'finished') {
-      playGameAudio('win', muted);
+      playGameAudio('win', mutedRef.current);
       recordOutcome(
         'checkers',
         checkers.winner === 'w' ? 'win' : 'loss',
@@ -337,25 +341,25 @@ export const GamesView: React.FC<GamesViewProps> = ({ authenticated = false, csr
         created_at: new Date().toISOString(),
       });
     }
-  }, [checkers.moveHistory.length, checkers.status, checkers.winner, muted, recordOutcome]);
+  }, [checkers.moveHistory.length, checkers.status, checkers.winner, recordOutcome]);
 
   useEffect(() => {
     if (connect4.status === 'won') {
-      playGameAudio('win', muted);
+      playGameAudio('win', mutedRef.current);
       recordOutcome('connect4', connect4.winner === 1 ? 'win' : 'loss', `c4:${connect4.lastMove?.join(',')}`);
     } else if (connect4.status === 'draw') {
       recordOutcome('connect4', 'draw', 'c4:draw');
     }
-  }, [connect4.lastMove, connect4.status, connect4.winner, muted, recordOutcome]);
+  }, [connect4.lastMove, connect4.status, connect4.winner, recordOutcome]);
 
   useEffect(() => {
     if (ttt.status === 'won') {
-      playGameAudio('win', muted);
+      playGameAudio('win', mutedRef.current);
       recordOutcome('tictactoe', ttt.winner === 'X' ? 'win' : 'loss', `ttt:${ttt.cells.join('')}`);
     } else if (ttt.status === 'draw') {
       recordOutcome('tictactoe', 'draw', `ttt:${ttt.cells.join('')}`);
     }
-  }, [muted, recordOutcome, ttt.cells, ttt.status, ttt.winner]);
+  }, [recordOutcome, ttt.cells, ttt.status, ttt.winner]);
 
   // Bot turns with smooth thinking delay
   useEffect(() => {
@@ -503,6 +507,7 @@ export const GamesView: React.FC<GamesViewProps> = ({ authenticated = false, csr
   const postReaction = async (payload: { title: string; preset_id?: string; url?: string }) => {
     playGameAudio('reaction', muted);
     setClipError(null);
+    const prevFeatured = featuredClip;
     const localClip: GameMediaReaction = {
       id: `local-${Date.now()}`,
       title: payload.title,
@@ -533,6 +538,8 @@ export const GamesView: React.FC<GamesViewProps> = ({ authenticated = false, csr
         setMediaFeed(res.media_feed);
         if (res.media_feed[0]) setFeaturedClip(res.media_feed[0]);
       } catch (err) {
+        setFeaturedClip(prevFeatured);
+        setMediaFeed((prev) => prev.filter((item) => item.id !== localClip.id));
         setClipError(err instanceof Error ? err.message : 'Unable to save media clip.');
       } finally {
         setClipBusy(false);
