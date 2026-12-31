@@ -43,7 +43,8 @@ impl BotState {
             None
         };
 
-        let (conn, db) = tokio::task::spawn_blocking(move || -> Result<(Connection, PersistentDatabase)> {
+        let (conn, db, loaded_rooms) = tokio::task::spawn_blocking(
+            move || -> Result<(Connection, PersistentDatabase, HashMap<String, (String, String)>)> {
             let conn = Connection::open(&db_path)?;
             conn.execute_batch(
                 "PRAGMA journal_mode=WAL;
@@ -144,8 +145,6 @@ impl BotState {
             Ok((conn, loaded, loaded_rooms))
         })
         .await??;
-
-        let (conn, db, loaded_rooms) = (conn.0, conn.1, conn.2);
 
         tracing::info!(
             "SQLite database ready ({} guild records loaded)",

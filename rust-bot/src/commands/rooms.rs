@@ -711,7 +711,7 @@ pub async fn kick(
             .edit_member(
                 ctx.http(),
                 user.id,
-                EditMember::new().voice_channel(Option::<ChannelId>::None),
+                EditMember::new().disconnect_member(),
             )
             .await;
     }
@@ -749,8 +749,13 @@ pub async fn claim(ctx: Context<'_>) -> Result<(), Error> {
     let owner_present = {
         let owner_uid = owner_id.parse::<u64>().ok().map(UserId::new);
         ctx.guild()
-            .and_then(|g| owner_uid.and_then(|oid| g.voice_states.get(&oid)))
-            .and_then(|vs| vs.channel_id)
+            .and_then(|g| {
+                if let Some(oid) = owner_uid {
+                    g.voice_states.get(&oid).and_then(|vs| vs.channel_id)
+                } else {
+                    None
+                }
+            })
             == Some(ch_id)
     };
     if owner_present {

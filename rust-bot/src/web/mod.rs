@@ -1,9 +1,9 @@
 use crate::config::AppConfig;
 use crate::models::{
     DiscordChannelStub, DiscordRoleStub, GuildSettings, LoopMode, MemberRecord, MemberStub,
-    MusicState, MusicTrack, WallPost, MAX_SETTINGS_PATCH_KEYS,
+    MusicState, WallPost, MAX_SETTINGS_PATCH_KEYS,
 };
-use crate::music::{detect_platform, resolve_track_metadata, start_playback};
+use crate::music::{resolve_track_metadata, start_playback};
 use crate::store::BotState;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
